@@ -238,8 +238,14 @@ final class AppLibrary {
         await refresh(cachePolicy: .allowed)
     }
 
+    /// Whether a scheduled check could start now: the library has loaded and
+    /// nothing is scanning, checking or updating.
+    var canRefreshAutomatically: Bool {
+        hasLoaded && phase == .idle && updatingApplicationIDs.isEmpty
+    }
+
     func refreshIfStale(after interval: TimeInterval = 60) async {
-        guard hasLoaded, phase == .idle, updatingApplicationIDs.isEmpty else { return }
+        guard canRefreshAutomatically else { return }
         if let lastCheckedAt, Date.now.timeIntervalSince(lastCheckedAt) < interval {
             return
         }

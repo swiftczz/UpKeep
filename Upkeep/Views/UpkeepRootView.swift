@@ -19,9 +19,17 @@ struct UpkeepRootView: View {
     @State private var isManualRefreshInProgress = false
     @State private var needsGitHubConnectionRefresh = false
     @State private var localApplicationChangeRefreshTask: Task<Void, Never>?
+    @State private var automaticCheckTask: Task<Void, Never>?
+    @AppStorage(AutomaticCheckInterval.defaultsKey)
+    private var automaticCheckMinutes = AutomaticCheckInterval.defaultMinutes
 
-    private static let periodicRefreshInterval: TimeInterval = 10 * 60
     private static let localApplicationChangeDebounce: Duration = .seconds(2)
+
+    private struct AutomaticCheckSchedule: Equatable {
+        let lastCheckedAt: Date?
+        let minutes: Int
+        let canCheck: Bool
+    }
 
     init(
         library: AppLibrary = AppLibrary(),
@@ -196,12 +204,17 @@ struct UpkeepRootView: View {
         .onChange(of: library.availableUpdates.count, initial: true) { _, count in
             NSApp?.dockTile.badgeLabel = count > 0 ? String(count) : nil
         }
-        .task {
-            while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(Self.periodicRefreshInterval))
-                guard !Task.isCancelled else { return }
-                await library.refreshIfStale(after: 0)
+        // Restarts whenever a check finishes, the interval changes or the library becomes
+        // free, so the wait always counts from the last finished check.
+        .task(id: automaticCheckSchedule) {
+            guard library.canRefreshAutomatically else { return }
+            let delay = AutomaticCheckInterval.delay(
+                minutes: automaticCheckMinutes, after: library.lastCheckedAt)
+            if delay > 0 {
+                try? await Task.sleep(for: .seconds(delay))
             }
+            guard !Task.isCancelled else { return }
+            startAutomaticCheck()
         }
         .task {
             for await _ in applicationChangeMonitor.changes() {
@@ -214,6 +227,7 @@ struct UpkeepRootView: View {
             cancelUpdateAllPreparation()
             cancelManualRefresh()
             cancelRefreshAfterLocalApplicationChange()
+            cancelAutomaticCheck()
         }
         .onChange(of: library.selectedApplicationID) { _, selectedID in
             if uninstallingApplication?.id != selectedID {
@@ -426,6 +440,29 @@ struct UpkeepRootView: View {
                 try? await Task.sleep(for: .milliseconds(100))
             }
         }
+    }
+
+    private var automaticCheckSchedule: AutomaticCheckSchedule {
+        AutomaticCheckSchedule(
+            lastCheckedAt: library.lastCheckedAt,
+            minutes: automaticCheckMinutes,
+            canCheck: library.canRefreshAutomatically
+        )
+    }
+
+    /// The check runs on its own task: starting it changes the schedule, and SwiftUI
+    /// would cancel the schedule's task along with anything running inside it.
+    private func startAutomaticCheck() {
+        guard automaticCheckTask == nil else { return }
+        automaticCheckTask = Task {
+            defer { automaticCheckTask = nil }
+            await library.refreshIfStale(after: 0)
+        }
+    }
+
+    private func cancelAutomaticCheck() {
+        automaticCheckTask?.cancel()
+        automaticCheckTask = nil
     }
 
     private func refreshAfterGitHubConnectionIfReady() {

@@ -7,9 +7,42 @@ struct UpkeepSettingsView: View {
     @State private var errorMessage: String?
     @AppStorage(UpdateAllConcurrency.defaultsKey)
     private var concurrentUpdates = UpdateAllConcurrency.defaultLimit
+    @AppStorage(AutomaticCheckInterval.defaultsKey)
+    private var automaticCheckMinutes = AutomaticCheckInterval.defaultMinutes
 
     var body: some View {
         Form {
+            Section {
+                LabeledContent("自动检查间隔") {
+                    HStack(spacing: 4) {
+                        TextField(
+                            "自动检查间隔（分钟）", value: $automaticCheckMinutes, format: .number
+                        )
+                        .labelsHidden()
+                        .multilineTextAlignment(.trailing)
+                        .frame(width: 52)
+                        .accessibilityIdentifier("settings.automaticCheckInterval")
+                        Text("分钟")
+                            .foregroundStyle(.secondary)
+                            .accessibilityHidden(true)
+                        Stepper(
+                            "自动检查间隔（分钟）", value: $automaticCheckMinutes,
+                            in: AutomaticCheckInterval.range, step: 5
+                        )
+                        .labelsHidden()
+                    }
+                }
+                // Typed values outside the range snap back to the nearest allowed one.
+                .onChange(of: automaticCheckMinutes) { _, value in
+                    let clamped = AutomaticCheckInterval.clamped(value)
+                    if clamped != value { automaticCheckMinutes = clamped }
+                }
+            } header: {
+                Text("检查更新")
+            } footer: {
+                Text("窗口打开时，距上次检查满这个时间就自动再检查一次，手动检查后重新计时。范围 5 到 1440 分钟。")
+            }
+
             Section {
                 LabeledContent("同时更新的应用数") {
                     HStack(spacing: 4) {

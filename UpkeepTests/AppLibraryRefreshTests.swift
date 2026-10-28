@@ -398,6 +398,40 @@ final class AppLibraryRefreshTests: XCTestCase {
         XCTAssertEqual(scanner.scanCount, 1)
     }
 
+    func testAutomaticCheckWaitsTheIntervalAfterTheLastCheck() {
+        let now = Date(timeIntervalSince1970: 1_777_000_000)
+
+        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 10, after: nil, now: now), 0)
+        XCTAssertEqual(
+            AutomaticCheckInterval.delay(minutes: 10, after: now.addingTimeInterval(-60), now: now),
+            540)
+        XCTAssertEqual(
+            AutomaticCheckInterval.delay(minutes: 10, after: now.addingTimeInterval(-900), now: now),
+            0)
+        // Out-of-range settings use the nearest allowed interval.
+        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 0, after: now, now: now), 300)
+        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 99_999, after: now, now: now), 86_400)
+    }
+
+    func testAutomaticCheckWaitsWhileTheLibraryIsBusy() async throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let application = makeApplication(name: "Example", status: .upToDate)
+        let library = AppLibrary(
+            applications: [application],
+            scanner: CountingScanner(applications: [application]),
+            coordinator: StubCoordinator(),
+            userDefaults: defaults,
+            libraryStore: .memory()
+        )
+        XCTAssertTrue(library.canRefreshAutomatically)
+
+        library.phase = .checking
+        XCTAssertFalse(library.canRefreshAutomatically)
+    }
+
     func testCancelledLocalScanReturnsToIdleAndAllowsNextScan() async {
         let seed = makeApplication(name: "Example", status: .upToDate)
         var updated = seed
