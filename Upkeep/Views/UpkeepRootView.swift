@@ -26,8 +26,9 @@ struct UpkeepRootView: View {
     private static let localApplicationChangeDebounce: Duration = .seconds(2)
 
     private struct AutomaticCheckSchedule: Equatable {
-        let lastCheckedAt: Date?
-        let minutes: Int
+        let nextCheckDate: Date
+        /// Restarts the wait when the default interval changes in Settings.
+        let defaultMinutes: Int
         let canCheck: Bool
     }
 
@@ -100,6 +101,11 @@ struct UpkeepRootView: View {
                             Task {
                                 await library.setPrereleasePolicy(policy, for: application.id)
                             }
+                        },
+                        checkInterval: library.checkInterval(for: application),
+                        defaultCheckMinutes: AutomaticCheckInterval.clamped(automaticCheckMinutes),
+                        setCheckInterval: { interval in
+                            library.setCheckInterval(interval, for: application.id)
                         },
                         requiresRelaunchConfirmation: {
                             await library.requiresRelaunchConfirmation(for: application)
@@ -204,12 +210,11 @@ struct UpkeepRootView: View {
         .onChange(of: library.availableUpdates.count, initial: true) { _, count in
             NSApp?.dockTile.badgeLabel = count > 0 ? String(count) : nil
         }
-        // Restarts whenever a check finishes, the interval changes or the library becomes
-        // free, so the wait always counts from the last finished check.
+        // Restarts whenever a check finishes, an interval changes or the library becomes
+        // free, so each application's wait counts from its own last check.
         .task(id: automaticCheckSchedule) {
             guard library.canRefreshAutomatically else { return }
-            let delay = AutomaticCheckInterval.delay(
-                minutes: automaticCheckMinutes, after: library.lastCheckedAt)
+            let delay = library.nextAutomaticCheckDate.timeIntervalSinceNow
             if delay > 0 {
                 try? await Task.sleep(for: .seconds(delay))
             }
@@ -444,8 +449,8 @@ struct UpkeepRootView: View {
 
     private var automaticCheckSchedule: AutomaticCheckSchedule {
         AutomaticCheckSchedule(
-            lastCheckedAt: library.lastCheckedAt,
-            minutes: automaticCheckMinutes,
+            nextCheckDate: library.nextAutomaticCheckDate,
+            defaultMinutes: automaticCheckMinutes,
             canCheck: library.canRefreshAutomatically
         )
     }
@@ -456,7 +461,7 @@ struct UpkeepRootView: View {
         guard automaticCheckTask == nil else { return }
         automaticCheckTask = Task {
             defer { automaticCheckTask = nil }
-            await library.refreshIfStale(after: 0)
+            await library.checkDueApplications()
         }
     }
 

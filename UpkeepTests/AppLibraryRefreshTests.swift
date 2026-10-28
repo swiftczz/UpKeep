@@ -219,7 +219,7 @@ final class AppLibraryRefreshTests: XCTestCase {
         )
 
         let automaticRefresh = Task {
-            await library.refreshIfStale(after: 0)
+            await library.checkDueApplications()
         }
 
         for _ in 0..<40 {
@@ -356,61 +356,165 @@ final class AppLibraryRefreshTests: XCTestCase {
         XCTAssertTrue(library.checkingApplicationIDs.isEmpty)
     }
 
-    func testRefreshIfStaleSkipsWhenRecentlyChecked() async throws {
+    func testDueCheckSkipsRecentlyCheckedApplications() async throws {
         let suiteName = "UpkeepTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
         let application = makeApplication(name: "Example", status: .upToDate)
+        let recorder = CheckedApplicationRecorder()
         let scanner = CountingScanner(applications: [application])
         let library = AppLibrary(
             applications: [application],
             scanner: scanner,
-            coordinator: StubCoordinator(),
+            coordinator: RecordingCoordinator(recorder: recorder),
             userDefaults: defaults,
             libraryStore: .memory()
         )
-        library.lastCheckedAt = .now
 
-        await library.refreshIfStale(after: 60)
+        await library.checkDueApplications()
+        await library.checkDueApplications()
 
-        XCTAssertEqual(scanner.scanCount, 0)
+        let checkedNames = await recorder.names()
+        XCTAssertEqual(checkedNames, ["Example"])
+        XCTAssertEqual(scanner.scanCount, 1)
     }
 
-    func testRefreshIfStaleRunsWhenLastCheckIsOld() async throws {
+    func testDueCheckChecksOnlyApplicationsPastTheirOwnInterval() async throws {
         let suiteName = "UpkeepTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
         defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        let application = makeApplication(name: "Example", status: .upToDate)
-        let scanner = CountingScanner(applications: [application])
+        let due = makeApplication(name: "Due", status: .upToDate)
+        let recent = makeApplication(name: "Recent", status: .upToDate)
+        let hourly = makeApplication(name: "Hourly", status: .upToDate)
+        let manual = makeApplication(name: "Manual", status: .upToDate)
+        let applications = [due, recent, hourly, manual]
+        let recorder = CheckedApplicationRecorder()
+        let scanner = CountingScanner(applications: applications)
         let library = AppLibrary(
-            applications: [application],
+            applications: applications,
+            scanner: scanner,
+            coordinator: RecordingCoordinator(recorder: recorder),
+            userDefaults: defaults,
+            libraryStore: .memory()
+        )
+        library.setCheckInterval(.minutes(60), for: hourly.id)
+        library.setCheckInterval(.manualOnly, for: manual.id)
+        let twentyMinutesAgo = Date.now.addingTimeInterval(-20 * 60)
+        library.applicationCheckedAt = [
+            due.id: twentyMinutesAgo,
+            recent.id: Date.now.addingTimeInterval(-60),
+            hourly.id: twentyMinutesAgo,
+            manual.id: .distantPast,
+        ]
+        let recentCheckedAt = library.applicationCheckedAt[recent.id]
+
+        await library.checkDueApplications()
+
+        let checkedNames = await recorder.names()
+        XCTAssertEqual(checkedNames, ["Due"])
+        XCTAssertEqual(scanner.scanCount, 1)
+        XCTAssertGreaterThan(try XCTUnwrap(library.applicationCheckedAt[due.id]), twentyMinutesAgo)
+        XCTAssertEqual(library.applicationCheckedAt[recent.id], recentCheckedAt)
+        // The next wake-up is the recently checked application's, nine minutes away.
+        XCTAssertEqual(library.nextAutomaticCheckDate.timeIntervalSinceNow, 9 * 60, accuracy: 5)
+
+        // A manual check covers every application, including manual-only ones.
+        await library.restartRefresh()
+        let allNames = await recorder.names()
+        XCTAssertEqual(Set(allNames.dropFirst()), ["Due", "Recent", "Hourly", "Manual"])
+    }
+
+    func testDueCheckRescansOnlyWhenTheLastScanIsOlderThanTheDefaultInterval() async throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let first = makeApplication(name: "First", status: .upToDate)
+        let second = makeApplication(name: "Second", status: .upToDate)
+        let scanner = CountingScanner(applications: [first, second])
+        let library = AppLibrary(
+            applications: [first, second],
             scanner: scanner,
             coordinator: StubCoordinator(),
             userDefaults: defaults,
             libraryStore: .memory()
         )
-        library.lastCheckedAt = Date.now.addingTimeInterval(-120)
+        library.applicationCheckedAt = [second.id: .now]
 
-        await library.refreshIfStale(after: 60)
+        await library.checkDueApplications()
+        library.applicationCheckedAt[second.id] = .distantPast
+        await library.checkDueApplications()
 
         XCTAssertEqual(scanner.scanCount, 1)
     }
 
-    func testAutomaticCheckWaitsTheIntervalAfterTheLastCheck() {
-        let now = Date(timeIntervalSince1970: 1_777_000_000)
+    func testCheckIntervalsAreStoredPerApplication() throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
 
-        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 10, after: nil, now: now), 0)
-        XCTAssertEqual(
-            AutomaticCheckInterval.delay(minutes: 10, after: now.addingTimeInterval(-60), now: now),
-            540)
-        XCTAssertEqual(
-            AutomaticCheckInterval.delay(minutes: 10, after: now.addingTimeInterval(-900), now: now),
-            0)
-        // Out-of-range settings use the nearest allowed interval.
-        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 0, after: now, now: now), 300)
-        XCTAssertEqual(AutomaticCheckInterval.delay(minutes: 99_999, after: now, now: now), 86_400)
+        let application = makeApplication(name: "Example", status: .upToDate)
+        let library = AppLibrary(
+            applications: [application], userDefaults: defaults, libraryStore: .memory())
+        library.setCheckInterval(.minutes(90), for: application.id)
+        let reloaded = AppLibrary(
+            applications: [application], userDefaults: defaults, libraryStore: .memory())
+        XCTAssertEqual(reloaded.checkInterval(for: application), .minutes(90))
+
+        library.setCheckInterval(.automatic, for: application.id)
+        let reset = AppLibrary(
+            applications: [application], userDefaults: defaults, libraryStore: .memory())
+        XCTAssertEqual(reset.checkInterval(for: application), .automatic)
+    }
+
+    func testCheckIntervalStorageAndTitles() throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        XCTAssertEqual(AutomaticCheckInterval.minutes(in: defaults), 10)
+        defaults.set(0, forKey: AutomaticCheckInterval.defaultsKey)
+        XCTAssertEqual(AutomaticCheckInterval.minutes(in: defaults), 5)
+        defaults.set(99_999, forKey: AutomaticCheckInterval.defaultsKey)
+        XCTAssertEqual(AutomaticCheckInterval.minutes(in: defaults), 1440)
+
+        XCTAssertEqual(ApplicationCheckInterval(storedMinutes: 0), .manualOnly)
+        XCTAssertEqual(ApplicationCheckInterval(storedMinutes: 2), .minutes(5))
+        XCTAssertNil(ApplicationCheckInterval(storedMinutes: -1))
+        XCTAssertEqual(ApplicationCheckInterval.automatic.minutes(default: 10), 10)
+        XCTAssertNil(ApplicationCheckInterval.manualOnly.minutes(default: 10))
+
+        XCTAssertEqual(ApplicationCheckInterval.automatic.title(defaultMinutes: 10), "默认（10 分钟）")
+        XCTAssertEqual(ApplicationCheckInterval.minutes(360).title(defaultMinutes: 10), "6 小时")
+        XCTAssertEqual(ApplicationCheckInterval.minutes(1440).title(defaultMinutes: 10), "每天")
+        XCTAssertEqual(ApplicationCheckInterval.minutes(45).title(defaultMinutes: 10), "45 分钟")
+    }
+
+    func testCheckTimesAreSavedWithTheSnapshot() async throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let application = makeApplication(name: "Example", status: .upToDate)
+        let store = ApplicationLibraryStore.memory()
+        let library = AppLibrary(
+            applications: [application],
+            scanner: CountingScanner(applications: [application]),
+            coordinator: StubCoordinator(),
+            userDefaults: defaults,
+            libraryStore: store
+        )
+
+        await library.checkDueApplications()
+
+        // The snapshot is written in the background.
+        for _ in 0..<100 where store.load()?.applicationCheckedAt?[application.id] == nil {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        let saved = try XCTUnwrap(store.load()?.applicationCheckedAt?[application.id])
+        XCTAssertEqual(saved, library.applicationCheckedAt[application.id])
     }
 
     func testAutomaticCheckWaitsWhileTheLibraryIsBusy() async throws {
@@ -581,7 +685,7 @@ final class AppLibraryRefreshTests: XCTestCase {
         let library = makeScanLibrary(
             seed: seed, scanner: scanner, coordinator: RecordingCoordinator(recorder: recorder)
         )
-        let task = Task { await library.refreshIfStale(after: 0) }
+        let task = Task { await library.checkDueApplications() }
         await full.started.wait()
         for _ in 0..<3 { await library.refreshInstalledApplications() }
         await full.release.open()

@@ -13,20 +13,20 @@ struct UpkeepSettingsView: View {
     var body: some View {
         Form {
             Section {
-                LabeledContent("自动检查间隔") {
+                LabeledContent("默认检查间隔") {
                     HStack(spacing: 4) {
                         TextField(
-                            "自动检查间隔（分钟）", value: $automaticCheckMinutes, format: .number
+                            "默认检查间隔（分钟）", value: $automaticCheckMinutes, format: .number
                         )
                         .labelsHidden()
                         .multilineTextAlignment(.trailing)
                         .frame(width: 52)
-                        .accessibilityIdentifier("settings.automaticCheckInterval")
+                        .accessibilityIdentifier("settings.defaultCheckInterval")
                         Text("分钟")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
                         Stepper(
-                            "自动检查间隔（分钟）", value: $automaticCheckMinutes,
+                            "默认检查间隔（分钟）", value: $automaticCheckMinutes,
                             in: AutomaticCheckInterval.range, step: 5
                         )
                         .labelsHidden()
@@ -40,7 +40,7 @@ struct UpkeepSettingsView: View {
             } header: {
                 Text("检查更新")
             } footer: {
-                Text("窗口打开时，距上次检查满这个时间就自动再检查一次，手动检查后重新计时。范围 5 到 1440 分钟。")
+                Text("窗口打开时，每个应用距上次检查满这个时间就自动再检查，手动检查后重新计时。单个应用可以在应用信息的“检查间隔”中另行设置。")
             }
 
             Section {

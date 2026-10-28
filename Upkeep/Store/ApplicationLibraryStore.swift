@@ -3,6 +3,8 @@ import Foundation
 struct ApplicationLibrarySnapshot: Codable, Sendable {
     var lastCheckedAt: Date?
     var applications: [AppRecord]
+    /// When each application was last checked, keyed by application ID.
+    var applicationCheckedAt: [String: Date]?
 
     mutating func discardUnverifiableReleases() {
         // A lost updater cannot substantiate a pending release from an older app edition.

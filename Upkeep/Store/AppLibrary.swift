@@ -19,6 +19,8 @@ final class AppLibrary {
     private(set) var automaticUpdates: [AppRecord] = []
     var phase: LibraryPhase = .idle
     var lastCheckedAt: Date?
+    /// When each application was last checked, so each one waits its own interval.
+    var applicationCheckedAt: [AppRecord.ID: Date]
     var alertMessage: String?
     private(set) var checkingApplicationIDs = Set<AppRecord.ID>()
     /// The size of the current check round, so progress can be shown as completed/total.
@@ -28,6 +30,8 @@ final class AppLibrary {
     private(set) var updateStatesByID: [AppRecord.ID: ApplicationUpdateState] = [:]
     /// Per-application pre-release choices, keyed like the ignore list.
     private(set) var prereleasePolicies: [String: PrereleasePolicy]
+    /// Per-application automatic check intervals, keyed like the ignore list.
+    private(set) var checkIntervals: [String: ApplicationCheckInterval]
     private(set) var ignoredBundleIdentifiers: Set<String> {
         didSet { rebuildApplicationSections() }
     }
@@ -41,13 +45,18 @@ final class AppLibrary {
     @ObservationIgnored private var pendingCheckedApplications: [AppRecord] = []
     @ObservationIgnored private var pendingCheckedFlushTask: Task<Void, Never>?
     @ObservationIgnored private var requestedRefreshCachePolicy: UpdateCachePolicy = .allowed
+    @ObservationIgnored private var requestedRefreshScope: RefreshScope = .due
     @ObservationIgnored private var refreshGeneration = 0
+    private var lastScannedAt: Date?
     private var hasLoaded: Bool
     private var refreshRequested = false
     private var installedApplicationRefreshRequested = false
 
     private static let ignoredBundleIdentifiersKey = "ignoredUpdateBundleIdentifiers"
     private static let prereleasePoliciesKey = "prereleasePolicies"
+    private static let checkIntervalsKey = "checkIntervals"
+    /// Applications due within this window are checked together, saving separate wake-ups.
+    private static let automaticCheckGrouping: TimeInterval = 60
     private static let maximumConcurrentChecks = 30
     private static let checkedResultBatchSize = 10
     private static let checkedResultFlushDelay = Duration.milliseconds(250)
@@ -66,14 +75,17 @@ final class AppLibrary {
         )
         let loadedApplications: [AppRecord]
         let loadedCheckedAt: Date?
+        let loadedApplicationCheckedAt: [AppRecord.ID: Date]
         if applications.isEmpty, let snapshot = libraryStore.load() {
             loadedApplications = snapshot.applications.filter {
                 FileManager.default.fileExists(atPath: $0.applicationURL.path)
             }
             loadedCheckedAt = snapshot.lastCheckedAt
+            loadedApplicationCheckedAt = snapshot.applicationCheckedAt ?? [:]
         } else {
             loadedApplications = applications
             loadedCheckedAt = applications.isEmpty ? nil : .now
+            loadedApplicationCheckedAt = [:]
         }
 
         self.applications = Self.uniqueApplications(loadedApplications)
@@ -87,8 +99,12 @@ final class AppLibrary {
         self.prereleasePolicies =
             (userDefaults.dictionary(forKey: Self.prereleasePoliciesKey) as? [String: String] ?? [:])
             .compactMapValues(PrereleasePolicy.init(rawValue:))
+        self.checkIntervals =
+            (userDefaults.dictionary(forKey: Self.checkIntervalsKey) as? [String: Int] ?? [:])
+            .compactMapValues(ApplicationCheckInterval.init(storedMinutes:))
         self.hasLoaded = !applications.isEmpty
         self.lastCheckedAt = loadedCheckedAt
+        self.applicationCheckedAt = loadedApplicationCheckedAt
         self.selectedApplicationID = Self.preferredSelection(
             in: loadedApplications,
             ignoring: ignoredBundleIdentifiers
@@ -205,7 +221,23 @@ final class AppLibrary {
             applications[index] == application
         else { return }
         applications[index] = Self.coalesceCheckResult(checked, over: applications[index])
+        applicationCheckedAt[applicationID] = .now
         persistSnapshot()
+    }
+
+    func checkInterval(for application: AppRecord) -> ApplicationCheckInterval {
+        checkIntervals[Self.ignoreIdentifier(for: application)] ?? .automatic
+    }
+
+    /// Saves the choice; the automatic check schedule picks it up from the last check.
+    func setCheckInterval(_ interval: ApplicationCheckInterval, for applicationID: AppRecord.ID) {
+        guard let application = applications.first(where: { $0.id == applicationID }) else {
+            return
+        }
+        checkIntervals[Self.ignoreIdentifier(for: application)] =
+            interval == .automatic ? nil : interval
+        userDefaults.set(
+            checkIntervals.compactMapValues(\.storedMinutes), forKey: Self.checkIntervalsKey)
     }
 
     /// Adds the user's per-application choices before a check or an update.
@@ -232,10 +264,11 @@ final class AppLibrary {
         persistSnapshot()
     }
 
+    /// Scans at launch and checks the applications whose interval has passed meanwhile.
     func loadIfNeeded() async {
         guard !hasLoaded else { return }
         hasLoaded = true
-        await refresh(cachePolicy: .allowed)
+        await refresh(cachePolicy: .allowed, scope: .due)
     }
 
     /// Whether a scheduled check could start now: the library has loaded and
@@ -244,12 +277,42 @@ final class AppLibrary {
         hasLoaded && phase == .idle && updatingApplicationIDs.isEmpty
     }
 
-    func refreshIfStale(after interval: TimeInterval = 60) async {
-        guard canRefreshAutomatically else { return }
-        if let lastCheckedAt, Date.now.timeIntervalSince(lastCheckedAt) < interval {
-            return
-        }
-        await refresh(cachePolicy: .allowed)
+    /// When the next automatic check is due: the earliest of each application's last
+    /// check plus its own interval, and of the next rescan at the default interval.
+    var nextAutomaticCheckDate: Date {
+        let defaultMinutes = AutomaticCheckInterval.minutes(in: userDefaults)
+        let nextScan = nextScanDate(defaultMinutes: defaultMinutes)
+        let nextCheck = applications.lazy
+            .compactMap { self.automaticCheckDate(for: $0, defaultMinutes: defaultMinutes) }
+            .min()
+        return min(nextScan, nextCheck ?? nextScan)
+    }
+
+    /// Checks the applications whose own interval has passed since their last check.
+    func checkDueApplications() async {
+        guard canRefreshAutomatically,
+            nextAutomaticCheckDate <= Date.now.addingTimeInterval(Self.automaticCheckGrouping)
+        else { return }
+        await refresh(cachePolicy: .allowed, scope: .due)
+    }
+
+    /// Rescans keep finding update sources for new applications even when no
+    /// application is due, so they follow the default interval.
+    private func nextScanDate(defaultMinutes: Int) -> Date {
+        (lastScannedAt ?? .distantPast).addingTimeInterval(TimeInterval(defaultMinutes * 60))
+    }
+
+    private func automaticCheckDate(for application: AppRecord, defaultMinutes: Int) -> Date? {
+        guard application.isCheckable || Self.isRefreshedByHomebrew(application),
+            let minutes = checkInterval(for: application).minutes(default: defaultMinutes)
+        else { return nil }
+        return (applicationCheckedAt[application.id] ?? .distantPast)
+            .addingTimeInterval(TimeInterval(minutes * 60))
+    }
+
+    /// Homebrew-only applications are checked together by the Homebrew pass of every refresh.
+    private static func isRefreshedByHomebrew(_ application: AppRecord) -> Bool {
+        application.updateConfiguration.mechanism == .homebrew && !application.isCheckable
     }
 
     func refreshInstalledApplications() async {
@@ -285,7 +348,7 @@ final class AppLibrary {
         } while installedApplicationRefreshRequested
 
         if refreshRequested {
-            await refresh(cachePolicy: requestedRefreshCachePolicy)
+            await refresh(cachePolicy: requestedRefreshCachePolicy, scope: requestedRefreshScope)
         }
     }
 
@@ -331,11 +394,12 @@ final class AppLibrary {
             checked,
             over: applications[currentIndex]
         )
+        applicationCheckedAt[applicationID] = .now
         persistSnapshot()
     }
 
     func refresh() async {
-        await refresh(cachePolicy: .reloadIgnoringCache)
+        await refresh(cachePolicy: .reloadIgnoringCache, scope: .all)
     }
 
     func restartRefresh() async {
@@ -343,31 +407,50 @@ final class AppLibrary {
         refreshGeneration += 1
         refreshRequested = false
         requestedRefreshCachePolicy = .allowed
+        requestedRefreshScope = .due
         await performRefresh(
             cachePolicy: .reloadIgnoringCache,
+            scope: .all,
             generation: refreshGeneration
         )
         await refreshPendingInstalledApplications()
     }
 
-    private func refresh(cachePolicy: UpdateCachePolicy) async {
+    /// Which applications a refresh checks.
+    private enum RefreshScope {
+        /// Every checkable application, after a full scan.
+        case all
+        /// Only the applications whose own interval has passed.
+        case due
+
+        func merging(_ other: RefreshScope) -> RefreshScope {
+            self == .all || other == .all ? .all : .due
+        }
+    }
+
+    private func refresh(cachePolicy: UpdateCachePolicy, scope: RefreshScope) async {
         guard !Task.isCancelled, updatingApplicationIDs.isEmpty else { return }
         guard phase == .idle else {
             refreshRequested = true
             requestedRefreshCachePolicy = requestedRefreshCachePolicy.merging(cachePolicy)
+            requestedRefreshScope = requestedRefreshScope.merging(scope)
             return
         }
 
         var activeCachePolicy = cachePolicy
+        var activeScope = scope
         repeat {
             refreshRequested = false
             requestedRefreshCachePolicy = .allowed
+            requestedRefreshScope = .due
             let completed = await performRefresh(
                 cachePolicy: activeCachePolicy,
+                scope: activeScope,
                 generation: refreshGeneration
             )
             guard completed else { return }
             activeCachePolicy = requestedRefreshCachePolicy
+            activeScope = requestedRefreshScope
         } while refreshRequested
         await refreshPendingInstalledApplications()
     }
@@ -375,11 +458,10 @@ final class AppLibrary {
     @discardableResult
     private func performRefresh(
         cachePolicy: UpdateCachePolicy,
+        scope: RefreshScope,
         generation: Int
     ) async -> Bool {
         guard !Task.isCancelled else { return false }
-        // This full scan covers local changes already queued before it starts.
-        installedApplicationRefreshRequested = false
         defer { finishRefresh(generation: generation) }
         let previousSelection = selectedApplicationID
         let previousApplications = applications
@@ -387,39 +469,59 @@ final class AppLibrary {
         pendingCheckedFlushTask = nil
         pendingCheckedApplications.removeAll(keepingCapacity: true)
         checkingApplicationIDs.removeAll(keepingCapacity: true)
-        phase = .scanning
         alertMessage = nil
 
-        if previousApplications.isEmpty {
-            let installedApplications = await scanner.scanInstalledApplications(
-                reusing: previousApplications
-            )
-            guard isCurrentRefresh(generation) else { return false }
-            if !installedApplications.isEmpty {
-                publish(installedApplications, selecting: previousSelection)
-                await Task.yield()
+        let defaultMinutes = AutomaticCheckInterval.minutes(in: userDefaults)
+        // Due checks reuse the current records unless the last scan is older than the
+        // default interval; file changes already rescan installed applications.
+        let scanIsDue =
+            nextScanDate(defaultMinutes: defaultMinutes)
+            <= Date.now.addingTimeInterval(Self.automaticCheckGrouping)
+        if scope == .all || scanIsDue {
+            // This full scan covers local changes already queued before it starts.
+            installedApplicationRefreshRequested = false
+            phase = .scanning
+
+            if previousApplications.isEmpty {
+                let installedApplications = await scanner.scanInstalledApplications(
+                    reusing: previousApplications
+                )
+                guard isCurrentRefresh(generation) else { return false }
+                if !installedApplications.isEmpty {
+                    publish(installedApplications, selecting: previousSelection)
+                    await Task.yield()
+                }
             }
+
+            let scannedApplications = await scanner.scan(reusing: previousApplications)
+            guard isCurrentRefresh(generation) else { return false }
+            lastScannedAt = .now
+
+            guard !scannedApplications.isEmpty else {
+                applications = []
+                selectedApplicationID = nil
+                checkingApplicationIDs.removeAll(keepingCapacity: true)
+                phase = .idle
+                lastCheckedAt = .now
+                persistSnapshot()
+                return true
+            }
+
+            publish(
+                Self.mergeKeepingCheckResults(scannedApplications, previous: previousApplications),
+                selecting: previousSelection
+            )
         }
 
-        let scannedApplications = await scanner.scan(reusing: previousApplications)
-        guard isCurrentRefresh(generation) else { return false }
-
-        guard !scannedApplications.isEmpty else {
-            applications = []
-            selectedApplicationID = nil
-            checkingApplicationIDs.removeAll(keepingCapacity: true)
-            phase = .idle
-            lastCheckedAt = .now
-            persistSnapshot()
-            return true
+        let checkStartedAt = Date.now
+        func isIncluded(_ application: AppRecord) -> Bool {
+            guard scope == .due else { return true }
+            guard let due = automaticCheckDate(for: application, defaultMinutes: defaultMinutes)
+            else { return false }
+            return due <= checkStartedAt.addingTimeInterval(Self.automaticCheckGrouping)
         }
-
-        publish(
-            Self.mergeKeepingCheckResults(scannedApplications, previous: previousApplications),
-            selecting: previousSelection
-        )
         phase = .checking
-        beginChecking(Self.checkableApplications(applications))
+        beginChecking(Self.checkableApplications(applications).filter(isIncluded))
         await Task.yield()
 
         let enrichedApplications = await coordinator.enrich(applications, cachePolicy: cachePolicy)
@@ -428,11 +530,14 @@ final class AppLibrary {
             Self.mergeKeepingCheckResults(enrichedApplications, previous: applications),
             selecting: selectedApplicationID
         )
+        for application in applications where Self.isRefreshedByHomebrew(application) {
+            applicationCheckedAt[application.id] = checkStartedAt
+        }
 
         let applicationsToCheck = Self.checkableApplications(
             applications,
             prioritizing: selectedApplicationID
-        )
+        ).filter(isIncluded)
         beginChecking(applicationsToCheck)
         await checkApplications(applicationsToCheck, generation: generation)
         guard isCurrentRefresh(generation) else { return false }
@@ -538,6 +643,10 @@ final class AppLibrary {
         pendingCheckedApplications.removeAll(keepingCapacity: true)
         guard !pending.isEmpty else { return }
         checkingApplicationIDs.subtract(pending.lazy.map(\.id))
+        let checkedAt = Date.now
+        for application in pending {
+            applicationCheckedAt[application.id] = checkedAt
+        }
 
         var updated = applications
         for application in pending {
@@ -552,9 +661,11 @@ final class AppLibrary {
     }
 
     private func persistSnapshot() {
+        let applicationIDs = Set(applications.map(\.id))
         let snapshot = ApplicationLibrarySnapshot(
             lastCheckedAt: lastCheckedAt,
-            applications: applications
+            applications: applications,
+            applicationCheckedAt: applicationCheckedAt.filter { applicationIDs.contains($0.key) }
         )
         let save = libraryStore.save
         Task.detached {

@@ -8,6 +8,9 @@ struct AppDetailView: View {
     let isUpdateIgnored: Bool
     let prereleasePolicy: PrereleasePolicy
     let setPrereleasePolicy: (PrereleasePolicy) -> Void
+    let checkInterval: ApplicationCheckInterval
+    let defaultCheckMinutes: Int
+    let setCheckInterval: (ApplicationCheckInterval) -> Void
     let requiresRelaunchConfirmation: () async -> Bool
     let primaryAction: () -> Void
     let openApplication: () -> Void
@@ -22,6 +25,8 @@ struct AppDetailView: View {
     /// Shown only when the running-app check is slow, so a quick check never flashes.
     @State private var showsPreparation = false
     @State private var isShowingMoreActions = false
+    @State private var isEditingCheckInterval = false
+    @State private var customCheckMinutes = AutomaticCheckInterval.defaultMinutes
 
     var body: some View {
         ScrollView {
@@ -61,6 +66,7 @@ struct AppDetailView: View {
             cancelPreparation()
             isConfirmingRelaunch = false
             isShowingMoreActions = false
+            isEditingCheckInterval = false
         }
         .onChange(of: primaryActionPhase) { _, _ in
             isShowingMoreActions = false
@@ -76,6 +82,15 @@ struct AppDetailView: View {
             Button("取消", role: .cancel) {}
         } message: {
             Text("此应用正在运行。更新会退出应用，安装完成后会重新打开。")
+        }
+        .alert("自定义检查间隔", isPresented: $isEditingCheckInterval) {
+            TextField("分钟", value: $customCheckMinutes, format: .number)
+            Button("确定") {
+                setCheckInterval(.minutes(AutomaticCheckInterval.clamped(customCheckMinutes)))
+            }
+            Button("取消", role: .cancel) {}
+        } message: {
+            Text("每隔多少分钟自动检查一次「\(application.name)」，范围 5 到 1440。")
         }
     }
 
@@ -367,6 +382,31 @@ struct AppDetailView: View {
             })
     }
 
+    /// How often this application is checked automatically. Homebrew-only applications
+    /// are checked together with every Homebrew pass, so they have no choice.
+    private var checkIntervalItem: InformationItem? {
+        guard application.isCheckable else { return nil }
+        let listed: [ApplicationCheckInterval] =
+            [.automatic] + ApplicationCheckInterval.presets + [.manualOnly]
+        var choices: [(title: String, isSelected: Bool, select: () -> Void)] = listed.map {
+            interval in
+            (
+                interval.title(defaultMinutes: defaultCheckMinutes), interval == checkInterval,
+                { setCheckInterval(interval) }
+            )
+        }
+        choices.append(("自定义…", !listed.contains(checkInterval), beginCustomCheckInterval))
+        return InformationItem(
+            label: "检查间隔", value: checkInterval.title(defaultMinutes: defaultCheckMinutes),
+            help: "距上次检查多久后自动再检查这个应用", choices: choices)
+    }
+
+    private func beginCustomCheckInterval() {
+        customCheckMinutes =
+            checkInterval.minutes(default: defaultCheckMinutes) ?? defaultCheckMinutes
+        isEditingCheckInterval = true
+    }
+
     private var informationItems: [InformationItem] {
         var items = [
             InformationItem(label: "状态", value: isUpdateIgnored ? "已忽略更新" : statusTitle),
@@ -406,9 +446,9 @@ struct AppDetailView: View {
                     action: showInFinder, help: "在 Finder 中显示 \(path)",
                     truncatesMiddle: true))
         }
-        if let receivedVersionsItem {
-            items.insert(receivedVersionsItem, at: min(5, items.count))
-        }
+        items.insert(
+            contentsOf: [receivedVersionsItem, checkIntervalItem].compactMap { $0 },
+            at: min(5, items.count))
         return items
     }
 
