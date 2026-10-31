@@ -110,7 +110,8 @@ struct HomebrewUpdateProvider: Sendable {
         if let known { return known }
         guard
             let output = try? await ProcessRunner.run(
-                executableURL: brewURL, arguments: ["info", "--json=v2", "--cask", token]),
+                executableURL: brewURL, arguments: ["info", "--json=v2", "--cask", token],
+                stopsWhenUpkeepQuits: true),
             let info = try? JSONDecoder().decode(BrewInfoResponse.self, from: output.data)
         else { return nil }
         return info.casks.first { $0.token == token }?.downloadURL
@@ -226,11 +227,13 @@ struct HomebrewUpdateProvider: Sendable {
         do {
             async let infoOutput = ProcessRunner.run(
                 executableURL: brewURL,
-                arguments: ["info", "--json=v2", "--installed", "--cask"]
+                arguments: ["info", "--json=v2", "--installed", "--cask"],
+                stopsWhenUpkeepQuits: true
             )
             async let outdatedOutput = ProcessRunner.run(
                 executableURL: brewURL,
-                arguments: ["outdated", "--cask", "--json=v2"]
+                arguments: ["outdated", "--cask", "--json=v2"],
+                stopsWhenUpkeepQuits: true
             )
 
             let info = try JSONDecoder().decode(BrewInfoResponse.self, from: await infoOutput.data)
@@ -266,7 +269,8 @@ struct HomebrewUpdateProvider: Sendable {
                     do {
                         let output = try await ProcessRunner.run(
                             executableURL: URL(fileURLWithPath: "/usr/sbin/pkgutil"),
-                            arguments: ["--files", identifier]
+                            arguments: ["--files", identifier],
+                            stopsWhenUpkeepQuits: true
                         )
                         return (
                             identifier,

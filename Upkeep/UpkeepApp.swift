@@ -2,6 +2,7 @@ import SwiftUI
 
 @main
 struct UpkeepApp: App {
+    @NSApplicationDelegateAdaptor(UpkeepAppDelegate.self) private var appDelegate
     private let applicationIconClient = ApplicationIconClient.live()
     @State private var githubAccount = GitHubAccount.shared
 
@@ -25,5 +26,12 @@ struct UpkeepApp: App {
                 .environment(githubAccount)
         }
         .windowResizability(.contentSize)
+    }
+}
+
+final class UpkeepAppDelegate: NSObject, NSApplicationDelegate {
+    func applicationWillTerminate(_ notification: Notification) {
+        // Otherwise a Homebrew check keeps running, and downloading, after Upkeep quits.
+        ProcessRunner.stopCommandsForQuit()
     }
 }

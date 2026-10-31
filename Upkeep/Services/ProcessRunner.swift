@@ -38,10 +38,24 @@ enum ProcessRunnerError: LocalizedError {
 }
 
 enum ProcessRunner {
+    /// Process groups of the running commands that must not outlive Upkeep.
+    private static let groupsStoppedOnQuit = ProcessGroups()
+
+    /// Stops every running command started with `stopsWhenUpkeepQuits`, along with
+    /// whatever it started, such as Homebrew's auto-update download. Process starts
+    /// each command in a process group of its own, so commands Upkeep did not start,
+    /// like a `brew` run in Terminal, are never touched.
+    static func stopCommandsForQuit() {
+        groupsStoppedOnQuit.terminateAll()
+    }
+
+    /// - Parameter stopsWhenUpkeepQuits: For commands that only read, such as update
+    ///   checks: stopping one partway must leave nothing half done.
     static func run(
         executableURL: URL,
         arguments: [String],
         captureTTY: Bool = false,
+        stopsWhenUpkeepQuits: Bool = false,
         onOutput: (@Sendable (String) -> Void)? = nil
     ) async throws -> ProcessOutput {
         let output = try await Task.detached(priority: .userInitiated) {
@@ -49,6 +63,7 @@ enum ProcessRunner {
                 executableURL: executableURL,
                 arguments: arguments,
                 captureTTY: captureTTY,
+                stopsWhenUpkeepQuits: stopsWhenUpkeepQuits,
                 onOutput: onOutput
             )
         }.value
@@ -67,6 +82,7 @@ enum ProcessRunner {
         executableURL: URL,
         arguments: [String],
         captureTTY: Bool,
+        stopsWhenUpkeepQuits: Bool,
         onOutput: (@Sendable (String) -> Void)?
     ) throws -> ProcessOutput {
         if captureTTY, let tty = PseudoTerminal.make() {
@@ -74,6 +90,7 @@ enum ProcessRunner {
                 executableURL: executableURL,
                 arguments: arguments,
                 terminal: tty,
+                stopsWhenUpkeepQuits: stopsWhenUpkeepQuits,
                 onOutput: onOutput
             )
         }
@@ -81,13 +98,27 @@ enum ProcessRunner {
         return try runOnPipes(
             executableURL: executableURL,
             arguments: arguments,
+            stopsWhenUpkeepQuits: stopsWhenUpkeepQuits,
             onOutput: onOutput
         )
+    }
+
+    /// Waits for a running process, stopping it if Upkeep quits first when asked to.
+    private static func waitUntilExit(_ process: Process, stopsWhenUpkeepQuits: Bool) {
+        guard stopsWhenUpkeepQuits else {
+            process.waitUntilExit()
+            return
+        }
+        let group = process.processIdentifier
+        groupsStoppedOnQuit.insert(group)
+        process.waitUntilExit()
+        groupsStoppedOnQuit.remove(group)
     }
 
     private static func runOnPipes(
         executableURL: URL,
         arguments: [String],
+        stopsWhenUpkeepQuits: Bool,
         onOutput: (@Sendable (String) -> Void)?
     ) throws -> ProcessOutput {
         let process = Process()
@@ -114,7 +145,7 @@ enum ProcessRunner {
 
         try process.run()
 
-        process.waitUntilExit()
+        waitUntilExit(process, stopsWhenUpkeepQuits: stopsWhenUpkeepQuits)
         outputPipe.fileHandleForReading.readabilityHandler = nil
         errorPipe.fileHandleForReading.readabilityHandler = nil
         drain(outputPipe.fileHandleForReading, into: collectedOutput, onOutput: onOutput)
@@ -131,6 +162,7 @@ enum ProcessRunner {
         executableURL: URL,
         arguments: [String],
         terminal: PseudoTerminal,
+        stopsWhenUpkeepQuits: Bool,
         onOutput: (@Sendable (String) -> Void)?
     ) throws -> ProcessOutput {
         let process = Process()
@@ -158,7 +190,7 @@ enum ProcessRunner {
         try? slaveError.close()
         terminal.closeSlave()
 
-        process.waitUntilExit()
+        waitUntilExit(process, stopsWhenUpkeepQuits: stopsWhenUpkeepQuits)
         terminal.master.readabilityHandler = nil
         drain(terminal.master, into: collectedOutput, onOutput: onOutput)
 
@@ -205,6 +237,7 @@ extension ProcessRunner {
             executableURL: executableURL,
             arguments: arguments,
             captureTTY: false,
+            stopsWhenUpkeepQuits: false,
             onOutput: nil
         )
         guard output.terminationStatus == 0 else {
@@ -214,6 +247,33 @@ extension ProcessRunner {
             )
         }
         return output
+    }
+}
+
+/// Process groups led by commands Upkeep started. Each is registered only while its
+/// leader runs, so its ID can't have been reused by an unrelated process.
+private final class ProcessGroups: @unchecked Sendable {
+    private let lock = NSLock()
+    private var groups: Set<pid_t> = []
+
+    func insert(_ group: pid_t) {
+        lock.lock()
+        groups.insert(group)
+        lock.unlock()
+    }
+
+    func remove(_ group: pid_t) {
+        lock.lock()
+        groups.remove(group)
+        lock.unlock()
+    }
+
+    func terminateAll() {
+        lock.lock()
+        defer { lock.unlock() }
+        for group in groups {
+            killpg(group, SIGTERM)
+        }
     }
 }
 
