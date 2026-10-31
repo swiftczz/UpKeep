@@ -426,6 +426,33 @@ final class AppLibraryRefreshTests: XCTestCase {
         XCTAssertEqual(Set(allNames.dropFirst()), ["Due", "Recent", "Hourly", "Manual"])
     }
 
+    func testLaunchChecksEveryApplicationExceptManualOnlyOnes() async throws {
+        let suiteName = "UpkeepTests.\(UUID().uuidString)"
+        let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))
+        defer { defaults.removePersistentDomain(forName: suiteName) }
+
+        let recent = makeApplication(name: "Recent", status: .upToDate)
+        let manual = makeApplication(name: "Manual", status: .upToDate)
+        AppLibrary(applications: [manual], userDefaults: defaults, libraryStore: .memory())
+            .setCheckInterval(.manualOnly, for: manual.id)
+
+        let recorder = CheckedApplicationRecorder()
+        let scanner = CountingScanner(applications: [recent, manual])
+        let library = AppLibrary(
+            scanner: scanner,
+            coordinator: RecordingCoordinator(recorder: recorder),
+            userDefaults: defaults,
+            libraryStore: .memory()
+        )
+        library.applicationCheckedAt = [recent.id: .now, manual.id: .distantPast]
+
+        await library.loadIfNeeded()
+
+        // A recent check doesn't hold the launch check back; manual-only does.
+        let checkedNames = await recorder.names()
+        XCTAssertEqual(checkedNames, ["Recent"])
+    }
+
     func testDueCheckRescansOnlyWhenTheLastScanIsOlderThanTheDefaultInterval() async throws {
         let suiteName = "UpkeepTests.\(UUID().uuidString)"
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suiteName))

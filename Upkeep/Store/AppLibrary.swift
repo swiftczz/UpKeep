@@ -268,7 +268,7 @@ final class AppLibrary {
     func loadIfNeeded() async {
         guard !hasLoaded else { return }
         hasLoaded = true
-        await refresh(cachePolicy: .allowed, scope: .due)
+        await refresh(cachePolicy: .allowed, scope: .launch)
     }
 
     /// Whether a scheduled check could start now: the library has loaded and
@@ -420,11 +420,16 @@ final class AppLibrary {
     private enum RefreshScope {
         /// Every checkable application, after a full scan.
         case all
+        /// Every application that checks automatically, after a full scan: opening
+        /// the window shows fresh results without overriding "manual only".
+        case launch
         /// Only the applications whose own interval has passed.
         case due
 
         func merging(_ other: RefreshScope) -> RefreshScope {
-            self == .all || other == .all ? .all : .due
+            if self == .all || other == .all { return .all }
+            if self == .launch || other == .launch { return .launch }
+            return .due
         }
     }
 
@@ -477,7 +482,7 @@ final class AppLibrary {
         let scanIsDue =
             nextScanDate(defaultMinutes: defaultMinutes)
             <= Date.now.addingTimeInterval(Self.automaticCheckGrouping)
-        if scope == .all || scanIsDue {
+        if scope != .due || scanIsDue {
             // This full scan covers local changes already queued before it starts.
             installedApplicationRefreshRequested = false
             phase = .scanning
@@ -515,10 +520,17 @@ final class AppLibrary {
 
         let checkStartedAt = Date.now
         func isIncluded(_ application: AppRecord) -> Bool {
-            guard scope == .due else { return true }
-            guard let due = automaticCheckDate(for: application, defaultMinutes: defaultMinutes)
-            else { return false }
-            return due <= checkStartedAt.addingTimeInterval(Self.automaticCheckGrouping)
+            switch scope {
+            case .all:
+                return true
+            case .launch:
+                return checkInterval(for: application) != .manualOnly
+            case .due:
+                guard
+                    let due = automaticCheckDate(for: application, defaultMinutes: defaultMinutes)
+                else { return false }
+                return due <= checkStartedAt.addingTimeInterval(Self.automaticCheckGrouping)
+            }
         }
         phase = .checking
         beginChecking(Self.checkableApplications(applications).filter(isIncluded))
