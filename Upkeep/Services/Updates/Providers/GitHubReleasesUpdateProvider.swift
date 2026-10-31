@@ -94,6 +94,49 @@ struct GitHubReleaseManifest: Equatable, Sendable {
         }
     }
 
+    static let updaterManifestMaximumBytes = 1_000_000
+
+    /// The small JSON manifest an app's own updater reads, such as
+    /// update-darwin-arm64.json; some releases carry their notes only there.
+    func updaterManifestAsset(architecture: MacCPUArchitecture = .current) -> Asset? {
+        assets
+            .filter { asset in
+                let name = asset.name.lowercased()
+                guard name.hasSuffix(".json"),
+                    (asset.size ?? 0) <= Int64(Self.updaterManifestMaximumBytes)
+                else { return false }
+                let tokens = Set(name.split { !$0.isLetter && !$0.isNumber })
+                guard tokens.isDisjoint(with: ["linux", "windows", "win", "win32", "win64"]) else {
+                    return false
+                }
+                return (name == "latest.json"
+                    || !tokens.isDisjoint(with: ["darwin", "macos", "mac", "osx"]))
+                    && ApplicationPackageInstaller.architectureScore(
+                        of: name, architecture: architecture) > 0
+            }
+            .max {
+                ApplicationPackageInstaller.architectureScore(of: $0.name, architecture: architecture)
+                    < ApplicationPackageInstaller.architectureScore(
+                        of: $1.name, architecture: architecture)
+            }
+    }
+
+    /// The manifest's notes, only when it describes this release's version.
+    static func notes(inUpdaterManifest data: Data, version: String) -> String? {
+        guard data.count <= updaterManifestMaximumBytes,
+            let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+            let manifestVersion = (json["version"] as? String)?.nonBlankValue,
+            unprefixedVersion(manifestVersion) == unprefixedVersion(version)
+        else { return nil }
+        return (json["notes"] as? String)?.nonBlankValue
+    }
+
+    private static func unprefixedVersion(_ version: String) -> String {
+        let trimmed = version.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let first = trimmed.first, first == "v" || first == "V" else { return trimmed }
+        return String(trimmed.dropFirst())
+    }
+
     static func sha256(for fileName: String, in data: Data) -> String? {
         guard data.count <= 1_000_000, let text = String(data: data, encoding: .utf8) else {
             return nil
@@ -224,12 +267,16 @@ struct GitHubReleasesUpdateProvider: Sendable {
                 in: release,
                 replacing: application
             )
+            var releaseNotes = release.releaseNotes
+            if releaseNotes == nil {
+                releaseNotes = await updaterManifestNotes(in: release)
+            }
             application.updateConfiguration.homepageURL =
                 application.updateConfiguration.homepageURL ?? release.releaseURL
             application.applyRemoteRelease(
                 version: release.version,
                 releaseDate: release.releaseDate,
-                releaseNotes: release.releaseNotes,
+                releaseNotes: releaseNotes,
                 releaseNotesURL: release.releaseURL,
                 packageByteCount: package?.size,
                 canInstall: installability.canInstall
@@ -433,6 +480,15 @@ struct GitHubReleasesUpdateProvider: Sendable {
             return nil
         }
         return GitHubReleaseManifest.sha256(for: package.name, in: data)
+    }
+
+    private func updaterManifestNotes(in release: GitHubReleaseManifest) async -> String? {
+        guard let manifest = release.updaterManifestAsset(),
+            let data = try? await fetchData(manifest.downloadURL)
+        else {
+            return nil
+        }
+        return GitHubReleaseManifest.notes(inUpdaterManifest: data, version: release.version)
     }
 }
 

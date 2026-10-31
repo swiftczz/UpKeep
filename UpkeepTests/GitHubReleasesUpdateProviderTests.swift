@@ -367,16 +367,134 @@ final class GitHubReleasesUpdateProviderTests: XCTestCase {
         )
     }
 
+    func testSelectsTheMacUpdaterManifestForThisArchitecture() throws {
+        let release = try XCTUnwrap(
+            GitHubReleaseManifest.parse(
+                releaseData(tag: "v0.2.2", assets: downbitAssets, assetSize: 2_048)))
+        XCTAssertEqual(
+            release.updaterManifestAsset(architecture: .arm64)?.name, "update-darwin-arm64.json")
+        XCTAssertEqual(
+            release.updaterManifestAsset(architecture: .x64)?.name, "update-darwin-amd64.json")
+
+        let tauri = try XCTUnwrap(
+            GitHubReleaseManifest.parse(
+                releaseData(tag: "v1.0.0", assets: ["App_1.0.0_aarch64.dmg", "latest.json"],
+                    assetSize: 2_048)))
+        XCTAssertEqual(tauri.updaterManifestAsset(architecture: .arm64)?.name, "latest.json")
+
+        let otherPlatforms = try XCTUnwrap(
+            GitHubReleaseManifest.parse(
+                releaseData(tag: "v0.2.2",
+                    assets: ["update-linux-arm64.json", "update-windows-arm64.json"],
+                    assetSize: 2_048)))
+        XCTAssertNil(otherPlatforms.updaterManifestAsset(architecture: .arm64))
+
+        let oversized = try XCTUnwrap(
+            GitHubReleaseManifest.parse(releaseData(tag: "v0.2.2", assets: downbitAssets)))
+        XCTAssertNil(oversized.updaterManifestAsset(architecture: .arm64))
+    }
+
+    func testReadsNotesOnlyFromAManifestForTheSameVersion() {
+        func manifest(_ values: [String: Any]) -> Data {
+            try! JSONSerialization.data(withJSONObject: values)
+        }
+
+        XCTAssertEqual(
+            GitHubReleaseManifest.notes(
+                inUpdaterManifest: manifest(["version": "0.2.2", "notes": "- Fixed"]),
+                version: "0.2.2"),
+            "- Fixed")
+        XCTAssertEqual(
+            GitHubReleaseManifest.notes(
+                inUpdaterManifest: manifest(["version": "v0.2.2", "notes": "- Fixed"]),
+                version: "0.2.2"),
+            "- Fixed")
+        XCTAssertNil(
+            GitHubReleaseManifest.notes(
+                inUpdaterManifest: manifest(["version": "0.2.1", "notes": "- Older"]),
+                version: "0.2.2"))
+        XCTAssertNil(
+            GitHubReleaseManifest.notes(
+                inUpdaterManifest: manifest(["version": "0.2.2", "notes": "  "]),
+                version: "0.2.2"))
+        XCTAssertNil(
+            GitHubReleaseManifest.notes(
+                inUpdaterManifest: manifest(["version": "0.2.2", "notes": ["- Fixed"]]),
+                version: "0.2.2"))
+    }
+
+    func testEmptyReleaseBodyTakesNotesFromTheUpdaterManifest() async throws {
+        let manifestURL = try XCTUnwrap(
+            URL(
+                string:
+                    "https://github.com/l0ng-ai/tty7/releases/download/v0.2.2/update-darwin-arm64.json"
+            ))
+        let release = releaseData(
+            tag: "v0.2.2", assets: downbitAssets, body: nil, assetSize: 2_048)
+        let provider = GitHubReleasesUpdateProvider(
+            fetchResponse: { _ in (200, release) },
+            fetchData: { url in
+                guard url.lastPathComponent != "SHA256SUMS" else { return nil }
+                XCTAssertEqual(url, manifestURL)
+                return try JSONSerialization.data(withJSONObject: [
+                    "version": "0.2.2", "notes": "- YouTube videos play again.",
+                ])
+            })
+
+        let checked = await provider.check(try downbitApplication())
+
+        XCTAssertEqual(checked.latestVersion, "0.2.2")
+        XCTAssertEqual(checked.releaseNotes, "- YouTube videos play again.")
+    }
+
+    func testReleaseBodyIsUsedWithoutFetchingTheUpdaterManifest() async throws {
+        let release = releaseData(tag: "v0.2.2", assets: downbitAssets, assetSize: 2_048)
+        let provider = GitHubReleasesUpdateProvider(
+            fetchResponse: { _ in (200, release) },
+            fetchData: { url in
+                XCTAssertNotEqual(url.pathExtension, "json", "Fetched the updater manifest")
+                return nil
+            })
+
+        let checked = await provider.check(try downbitApplication())
+
+        XCTAssertEqual(checked.releaseNotes, "Changes")
+    }
+
+    private let downbitAssets = [
+        "downbit-0.2.1-to-0.2.2-darwin-arm64.delta", "downbit-0.2.2-amd64.dmg",
+        "downbit-0.2.2-arm64.dmg", "downbit-0.2.2-darwin-arm64.tar.gz",
+        "downbit-0.2.2-linux-arm64.tar.gz", "downbit-setup-0.2.2-arm64.exe",
+        "downbit_0.2.2_arm64.deb", "install.sh", "SHA256SUMS",
+        "update-darwin-amd64.json", "update-darwin-arm64.json", "update-linux-arm64.json",
+        "update-windows-arm64.json",
+    ]
+
+    private func downbitApplication() throws -> AppRecord {
+        let apiURL = try XCTUnwrap(
+            URL(string: "https://api.github.com/repos/egoist/downbit-support/releases/latest"))
+        return AppRecord(
+            name: "Downbit",
+            bundleIdentifier: "dev.egoist.downbit",
+            applicationURL: URL(fileURLWithPath: "/Applications/Downbit.app"),
+            currentVersion: "0.2.1",
+            updateConfiguration: UpdateConfiguration(mechanism: .githubReleases, feedURL: apiURL),
+            status: .checking
+        )
+    }
+
     private func releaseData(
         tag: String,
         assets: [String] = [],
         prerelease: Bool = false,
-        draft: Bool = false
+        draft: Bool = false,
+        body: String? = "Changes",
+        assetSize: Int = 12_345_678
     ) -> Data {
         let values: [String: Any] = [
             "tag_name": tag,
             "name": tag,
-            "body": "Changes",
+            "body": body ?? NSNull(),
             "published_at": "2026-08-30T00:00:00Z",
             "html_url": "https://github.com/l0ng-ai/tty7/releases/tag/\(tag)",
             "prerelease": prerelease,
@@ -386,7 +504,7 @@ final class GitHubReleasesUpdateProviderTests: XCTestCase {
                     "name": name,
                     "browser_download_url":
                         "https://github.com/l0ng-ai/tty7/releases/download/\(tag)/\(name)",
-                    "size": 12_345_678,
+                    "size": assetSize,
                 ]
             },
         ]
