@@ -23,6 +23,9 @@ extension UpdateSourceRuleSet {
     ///   separate origin and path strings.
     /// - `workbuddy`, `workbuddy-ai`: WorkBuddy's v2 update API answers 204 when the
     ///   installed version is current, and otherwise describes one package.
+    /// - `xiaomi-mimo`: Xiaomi MiMo's app-update.yml names a folder that no longer
+    ///   holds `latest-mac.yml`; the app reads that folder's per-platform
+    ///   `manifest.json` in code instead.
     /// - `zcode`: ZCode's app-update.yml is a localhost placeholder; the app builds
     ///   its electron-builder manifest URL in code.
     /// - `clash-verge-rev`: Clash Verge Rev publishes its Tauri manifest as
@@ -99,6 +102,22 @@ extension UpdateSourceRuleSet {
               "date": "timestamp",
               "assetURL": "url",
               "assetSHA256": "sha256hash"
+            }
+          },
+          {
+            "id": "xiaomi-mimo",
+            "name": "Xiaomi MiMo",
+            "kind": "jsonFeed",
+            "match": { "bundleIdentifier": "com.xiaomi.mimo.desktop" },
+            "feed": "https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/manifest.json",
+            "homepage": "https://mimo.xiaomi.com/",
+            "fields": {
+              "version": "platforms.mac-arm64.version",
+              "notes": "platforms.mac-arm64.notes",
+              "date": "platforms.mac-arm64.timestamp",
+              "assets": "platforms.mac-arm64",
+              "assetSHA256": "sha256hash",
+              "assetSize": "size"
             }
           },
           {

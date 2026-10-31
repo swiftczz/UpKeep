@@ -365,6 +365,59 @@ final class UpdateSourceRuleTests: XCTestCase {
             release.selectedPackage(architecture: .x64)?.name, "FluxDown-0.6.1-macos-x64.dmg")
     }
 
+    func testXiaomiMiMoReadsTheMacEntryOfItsManifestInsteadOfItsElectronFeed() throws {
+        let url = try makeApplication(
+            bundleIdentifier: "com.xiaomi.mimo.desktop", version: "26.929.292248")
+        defer { try? FileManager.default.removeItem(at: url.deletingLastPathComponent()) }
+        let resources = url.appendingPathComponent("Contents/Resources")
+        try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
+        try write(
+            "provider: generic\nurl: https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/\n",
+            to: resources.appendingPathComponent("app-update.yml"))
+
+        let configuration = try XCTUnwrap(ApplicationScanner.makeRecord(from: url))
+            .updateConfiguration
+        XCTAssertEqual(configuration.mechanism, .customAPI)
+        XCTAssertEqual(configuration.identifier, "rule:xiaomi-mimo")
+        let feed = try XCTUnwrap(configuration.feedURL)
+        XCTAssertEqual(
+            feed.absoluteString,
+            "https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/manifest.json")
+
+        let fields = try XCTUnwrap(
+            UpdateSourceRuleSet.builtIn.match(
+                configurationIdentifier: configuration.identifier,
+                bundleIdentifier: "com.xiaomi.mimo.desktop")?.rule.fields)
+        let release = try XCTUnwrap(
+            RuleJSONReleaseParser(fields: fields).parse(
+                try json([
+                    "platforms": [
+                        "mac-arm64": [
+                            "url":
+                                "https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/XiaomiMiMo-26.1023.231655-arm64.dmg",
+                            "version": "26.1023.231655",
+                            "sha256hash": "b09ca4e7",
+                            "size": 380_360_789,
+                            "timestamp": 1_792_746_195_178,
+                            "notes": "修复一些已知问题。",
+                        ],
+                        "win-x64": [
+                            "url":
+                                "https://mimocode-cdn.xiaomimimo.com/mimocode/mimodesktop/XiaomiMiMo-26.1024.100000-x64-setup.exe",
+                            "version": "26.1024.100000",
+                        ],
+                    ]
+                ]), sourceURL: feed))
+
+        XCTAssertEqual(release.version, "26.1023.231655")
+        XCTAssertEqual(release.notes, "修复一些已知问题。")
+        XCTAssertNotNil(release.publicationDate)
+        let package = try XCTUnwrap(release.selectedPackage(architecture: .arm64))
+        XCTAssertEqual(package.name, "XiaomiMiMo-26.1023.231655-arm64.dmg")
+        XCTAssertEqual(package.sha256, "b09ca4e7")
+        XCTAssertEqual(package.size, 380_360_789)
+    }
+
     func testRuleParserReadsOnlyTheNamedFields() throws {
         let fields = UpdateSourceRule.Fields(
             version: ["release.tag", "release.version"],
