@@ -74,8 +74,12 @@ private actor ApplicationIconCache {
 
         // Icons are visible content the user is waiting for; at a lower priority they
         // wait behind the scan's disk reads and Homebrew's processes.
+        let wasReplaced = cachedIcon != nil
         let task = Task.detached(priority: .userInitiated) {
-            Self.generateIcon(for: applicationURL, displayScale: displayScale)
+            if wasReplaced || Self.changedRecently(applicationURL) {
+                Self.refreshRegistration(of: applicationURL)
+            }
+            return Self.generateIcon(for: applicationURL, displayScale: displayScale)
         }
         pendingIcons[pendingKey] = task
 
@@ -87,6 +91,20 @@ private actor ApplicationIconCache {
             }
         }
         return icon
+    }
+
+    /// Launch Services learns about a replaced bundle a few seconds late, and until then
+    /// draws it as an app that cannot open. Registering the bundle first reads its real icon.
+    static func refreshRegistration(of applicationURL: URL) {
+        guard applicationURL.pathExtension == "app" else { return }
+        LSRegisterURL(applicationURL as CFURL, true)
+    }
+
+    /// Registering takes tens of milliseconds, so only bundles that just changed pay for it.
+    static func changedRecently(_ applicationURL: URL, now: Date = .now) -> Bool {
+        let values = try? applicationURL.resourceValues(forKeys: [.attributeModificationDateKey])
+        guard let changedAt = values?.attributeModificationDate else { return false }
+        return now.timeIntervalSince(changedAt) < 10 * 60
     }
 
     /// Reads the bundle's icon through Launch Services. Quick Look thumbnails were

@@ -50,14 +50,39 @@ final class ApplicationIconClientTests: XCTestCase {
         XCTAssertEqual(client.cached(url, 1)?.revision, "2.0")
     }
 
-    private func makeBundle(at url: URL, red: CGFloat, blue: CGFloat) throws {
+    func testAnUpdatedBundleIsNotShownAsAnAppThatCannotOpen() async throws {
+        let directory = FileManager.default.temporaryDirectory
+            .appendingPathComponent(UUID().uuidString, isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: directory) }
+        let url = directory.appendingPathComponent("Probe.app", isDirectory: true)
+        // Mid-install the bundle names an executable that is not there yet.
+        try makeBundle(at: url, red: 1, blue: 0, executable: "Probe")
+        let client = ApplicationIconClient.live()
+        let blockedLoad = await client.load(url, "partial", 1)
+        let blocked = try XCTUnwrap(blockedLoad)
+
+        let executables = url.appendingPathComponent("Contents/MacOS", isDirectory: true)
+        try FileManager.default.createDirectory(at: executables, withIntermediateDirectories: true)
+        try FileManager.default.copyItem(
+            at: URL(fileURLWithPath: "/usr/bin/true"),
+            to: executables.appendingPathComponent("Probe"))
+        // Launch Services would keep the blocked icon for a few seconds after this.
+        let installedLoad = await client.load(url, "installed", 1)
+        let installed = try XCTUnwrap(installedLoad)
+        XCTAssertNotEqual(pixels(of: installed), pixels(of: blocked))
+    }
+
+    private func makeBundle(
+        at url: URL, red: CGFloat, blue: CGFloat, executable: String? = nil
+    ) throws {
         let resources = url.appendingPathComponent("Contents/Resources", isDirectory: true)
         try FileManager.default.createDirectory(at: resources, withIntermediateDirectories: true)
-        let info: NSDictionary = [
+        let info = NSMutableDictionary(dictionary: [
             "CFBundleIdentifier": "test.upkeep.icon-probe",
             "CFBundlePackageType": "APPL",
             "CFBundleIconFile": "AppIcon",
-        ]
+        ])
+        info["CFBundleExecutable"] = executable
         try info.write(to: url.appendingPathComponent("Contents/Info.plist"))
 
         let context = try XCTUnwrap(
