@@ -399,9 +399,10 @@ enum ApplicationPackageInstaller {
         let downloader = FileDownloadTask(progress: progress)
         defer { downloader.invalidate() }
 
-        var lastError: (any Error)?
         let totalAttempts = NetworkRetryPolicy.downloadAttempts
-        for attempt in 0..<totalAttempts {
+        var failedAttempts = 0
+        var furthestByteCount: Int64 = 0
+        while true {
             do {
                 let download = try await downloader.download(from: url)
                 guard
@@ -423,19 +424,48 @@ enum ApplicationPackageInstaller {
             } catch let error as CancellationError {
                 throw error
             } catch {
-                lastError = error
-                guard NetworkRetryPolicy.shouldRetry(error), attempt < totalAttempts - 1 else {
-                    throw NetworkRetryPolicy.presentableError(error, attempts: attempt + 1)
+                guard NetworkRetryPolicy.shouldRetry(error) else {
+                    throw NetworkRetryPolicy.presentableError(error, attempts: failedAttempts + 1)
                 }
-                progress(.indeterminate("连接中断，正在重试（\(attempt + 2)/\(totalAttempts)）…"))
+                // An attempt that got further continues from there without using up a retry,
+                // so a server that keeps dropping the connection still delivers the whole file.
+                let receivedByteCount = downloader.receivedByteCount
+                if downloader.canResume,
+                    receivedByteCount >= furthestByteCount + NetworkRetryPolicy.downloadProgressStep
+                {
+                    furthestByteCount = receivedByteCount
+                    progress(.indeterminate("连接中断，正在继续下载…"))
+                    try await NetworkRetryPolicy.sleepBeforeRetry(afterAttempt: 0)
+                    continue
+                }
+                failedAttempts += 1
+                guard failedAttempts < totalAttempts else {
+                    throw NetworkRetryPolicy.presentableError(error, attempts: failedAttempts)
+                }
+                progress(
+                    .indeterminate("连接中断，正在重试（\(failedAttempts + 1)/\(totalAttempts)）…"))
                 try await NetworkRetryPolicy.sleepBeforeRetry(
-                    afterAttempt: attempt,
+                    afterAttempt: failedAttempts - 1,
                     retryAfter: NetworkRetryPolicy.retryAfterDelay(from: error)
                 )
             }
         }
-        let error = lastError ?? ApplicationPackageInstallerError.downloadFailed
-        throw NetworkRetryPolicy.presentableError(error, attempts: totalAttempts)
+    }
+
+    /// URLSession keeps an interrupted download's partial file in the temporary directory
+    /// for resuming, and nothing removes it once the download is abandoned. The file is
+    /// named only inside the resume data's archive.
+    static func discardPartialDownload(resumeData: Data) {
+        guard
+            let archive = try? PropertyListSerialization.propertyList(
+                from: resumeData, format: nil) as? [String: Any]
+        else { return }
+        let values = archive["$objects"] as? [Any] ?? Array(archive.values)
+        for case let name as String in values
+        where name.wholeMatch(of: /CFNetworkDownload_[A-Za-z0-9]+\.tmp/) != nil {
+            try? FileManager.default.removeItem(
+                at: FileManager.default.temporaryDirectory.appendingPathComponent(name))
+        }
     }
 
     static func supportedPackageFileName(
@@ -643,6 +673,9 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
     private var activeTask: URLSessionDownloadTask?
     private var stagedURL: URL?
     private var isCancelled = false
+    /// Left by an interrupted attempt so the next one continues instead of starting over.
+    private var resumeData: Data?
+    private var receivedBytes: Int64 = 0
 
     private lazy var session = URLSession(
         configuration: ApplicationPackageInstaller.downloadSessionConfiguration(),
@@ -671,9 +704,29 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
         }
     }
 
+    /// Bytes on disk after the last attempt, including any carried over from earlier ones.
+    var receivedByteCount: Int64 {
+        lock.lock()
+        defer { lock.unlock() }
+        return receivedBytes
+    }
+
+    var canResume: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return resumeData != nil
+    }
+
     func invalidate() {
         cancel()
         session.finishTasksAndInvalidate()
+        lock.lock()
+        let abandonedResumeData = resumeData
+        resumeData = nil
+        lock.unlock()
+        if let abandonedResumeData {
+            ApplicationPackageInstaller.discardPartialDownload(resumeData: abandonedResumeData)
+        }
     }
 
     private func start(
@@ -689,7 +742,11 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
 
         self.continuation = continuation
         stagedURL = nil
-        let task = session.downloadTask(with: request)
+        receivedBytes = 0
+        let task =
+            resumeData.map { session.downloadTask(withResumeData: $0) }
+            ?? session.downloadTask(with: request)
+        resumeData = nil
         activeTask = task
         lock.unlock()
         task.resume()
@@ -718,6 +775,10 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
         totalBytesWritten: Int64,
         totalBytesExpectedToWrite: Int64
     ) {
+        // A resumed task counts the bytes it carried over.
+        lock.lock()
+        receivedBytes = totalBytesWritten
+        lock.unlock()
         guard totalBytesExpectedToWrite > 0 else { return }
         progress(
             UpdateProgress(
@@ -754,6 +815,9 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
         didCompleteWithError error: (any Error)?
     ) {
         if let error {
+            lock.lock()
+            resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
+            lock.unlock()
             if (error as? URLError)?.code == .cancelled {
                 finish(.failure(CancellationError()))
             } else {

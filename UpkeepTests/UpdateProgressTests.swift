@@ -13,6 +13,7 @@ final class UpdateProgressTests: XCTestCase {
             "正在退出…": .preparing,
             "正在下载…": .downloading,
             "连接中断，正在重试（2/3）…": .downloading,
+            "连接中断，正在继续下载…": .downloading,
             "正在校验…": .verifying,
             "正在验证安装包…": .verifying,
             "正在验证更新…": .verifying,

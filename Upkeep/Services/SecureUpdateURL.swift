@@ -255,6 +255,8 @@ enum UpdateHTTPError: LocalizedError {
 enum NetworkRetryPolicy {
     static let metadataAttempts = 2
     static let downloadAttempts = 4
+    /// How far an interrupted download must have got for its retry to be free.
+    static let downloadProgressStep: Int64 = 1_000_000
 
     private static let retryableURLErrorCodes: Set<URLError.Code> = [
         .timedOut,

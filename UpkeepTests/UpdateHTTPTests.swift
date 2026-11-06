@@ -185,6 +185,30 @@ final class UpdateHTTPTests: XCTestCase {
         XCTAssertEqual(NetworkRetryPolicy.retryAfterDelay(from: response), 30)
     }
 
+    func testAbandonedDownloadRemovesOnlyTheFileItsResumeDataNames() throws {
+        let temporary = FileManager.default.temporaryDirectory
+        let token = UUID().uuidString.replacingOccurrences(of: "-", with: "")
+        let partial = temporary.appendingPathComponent("CFNetworkDownload_\(token).tmp")
+        let unrelated = temporary.appendingPathComponent("CFNetworkDownload_\(token)x.tmp")
+        for file in [partial, unrelated] {
+            try Data("partial".utf8).write(to: file)
+        }
+        defer { try? FileManager.default.removeItem(at: unrelated) }
+
+        // Shaped like URLSession's resume data: a keyed archive of the resume info.
+        let resumeInfo: NSDictionary = [
+            "NSURLSessionResumeInfoTempFileName": partial.lastPathComponent,
+            "NSURLSessionResumeBytesReceived": 1024,
+            "NSURLSessionDownloadURL": "https://example.com/App.zip",
+        ]
+        let resumeData = try NSKeyedArchiver.archivedData(
+            withRootObject: resumeInfo, requiringSecureCoding: false)
+
+        ApplicationPackageInstaller.discardPartialDownload(resumeData: resumeData)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: partial.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: unrelated.path))
+    }
+
     func testTLSFailureGetsActionableMessageAfterRetries() {
         let error = NetworkRetryPolicy.presentableError(
             URLError(.secureConnectionFailed),
