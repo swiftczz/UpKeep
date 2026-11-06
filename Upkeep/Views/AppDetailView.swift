@@ -96,7 +96,7 @@ struct AppDetailView: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: 18) {
-            AppIconView(applicationURL: application.applicationURL, size: 80)
+            AppIconView(application: application, size: 80)
                 .id(application.id)
 
             VStack(alignment: .leading, spacing: 6) {

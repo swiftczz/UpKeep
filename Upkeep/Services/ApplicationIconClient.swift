@@ -6,8 +6,11 @@ import Synchronization
 
 struct ApplicationIconClient: Sendable {
     /// Answers synchronously so a view can render an already loaded icon in its first frame.
-    var cached: @Sendable (_ applicationURL: URL, _ displayScale: CGFloat) -> CGImage?
-    var load: @Sendable (_ applicationURL: URL, _ displayScale: CGFloat) async -> CGImage?
+    /// It is the last icon read for the bundle, which may predate the bundle's latest revision.
+    var cached: @Sendable (_ applicationURL: URL, _ displayScale: CGFloat) -> CachedApplicationIcon?
+    var load:
+        @Sendable (_ applicationURL: URL, _ revision: String, _ displayScale: CGFloat) async ->
+            CGImage?
 
     static func live() -> ApplicationIconClient {
         let cache = ApplicationIconCache()
@@ -15,11 +18,19 @@ struct ApplicationIconClient: Sendable {
             cached: { applicationURL, displayScale in
                 cache.cachedIcon(for: applicationURL, displayScale: displayScale)
             },
-            load: { applicationURL, displayScale in
-                await cache.icon(for: applicationURL, displayScale: displayScale)
+            load: { applicationURL, revision, displayScale in
+                await cache.icon(
+                    for: applicationURL, revision: revision, displayScale: displayScale)
             }
         )
     }
+}
+
+/// An icon with the bundle revision it was read at. Updates replace a bundle at the same
+/// path, so the path alone cannot tell an outdated icon from a current one.
+struct CachedApplicationIcon: Sendable {
+    let revision: String
+    let image: CGImage
 }
 
 private actor ApplicationIconCache {
@@ -33,21 +44,31 @@ private actor ApplicationIconCache {
         }
     }
 
-    private let cachedIcons = Mutex<[CacheKey: CGImage]>([:])
-    private var pendingIcons: [CacheKey: Task<CGImage?, Never>] = [:]
+    private struct PendingKey: Hashable {
+        let key: CacheKey
+        let revision: String
+    }
 
-    nonisolated func cachedIcon(for applicationURL: URL, displayScale: CGFloat) -> CGImage? {
+    /// One icon per bundle and scale; reading a newer revision replaces it.
+    private let cachedIcons = Mutex<[CacheKey: CachedApplicationIcon]>([:])
+    private var pendingIcons: [PendingKey: Task<CGImage?, Never>] = [:]
+
+    nonisolated func cachedIcon(
+        for applicationURL: URL, displayScale: CGFloat
+    ) -> CachedApplicationIcon? {
         let key = CacheKey(applicationURL, displayScale: displayScale)
         return cachedIcons.withLock { $0[key] }
     }
 
-    func icon(for applicationURL: URL, displayScale: CGFloat) async -> CGImage? {
+    func icon(for applicationURL: URL, revision: String, displayScale: CGFloat) async -> CGImage? {
         let key = CacheKey(applicationURL, displayScale: displayScale)
 
-        if let cachedIcon = cachedIcons.withLock({ $0[key] }) {
-            return cachedIcon
+        let cachedIcon = cachedIcons.withLock { $0[key] }
+        if let cachedIcon, cachedIcon.revision == revision {
+            return cachedIcon.image
         }
-        if let pendingIcon = pendingIcons[key] {
+        let pendingKey = PendingKey(key: key, revision: revision)
+        if let pendingIcon = pendingIcons[pendingKey] {
             return await pendingIcon.value
         }
 
@@ -56,12 +77,14 @@ private actor ApplicationIconCache {
         let task = Task.detached(priority: .userInitiated) {
             Self.generateIcon(for: applicationURL, displayScale: displayScale)
         }
-        pendingIcons[key] = task
+        pendingIcons[pendingKey] = task
 
         let icon = await task.value
-        pendingIcons[key] = nil
+        pendingIcons[pendingKey] = nil
         if let icon {
-            cachedIcons.withLock { $0[key] = icon }
+            cachedIcons.withLock {
+                $0[key] = CachedApplicationIcon(revision: revision, image: icon)
+            }
         }
         return icon
     }

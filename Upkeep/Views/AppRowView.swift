@@ -12,7 +12,7 @@ struct AppRowView: View {
 
     var body: some View {
         HStack(spacing: 11) {
-            AppIconView(applicationURL: application.applicationURL, size: 42)
+            AppIconView(application: application, size: 42)
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(alignment: .firstTextBaseline, spacing: 8) {

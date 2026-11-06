@@ -98,7 +98,7 @@ struct UninstallApplicationView: View {
 
     private var header: some View {
         HStack(alignment: .center, spacing: 18) {
-            AppIconView(applicationURL: application.applicationURL, size: 80)
+            AppIconView(application: application, size: 80)
 
             VStack(alignment: .leading, spacing: 6) {
                 Text(application.name)
