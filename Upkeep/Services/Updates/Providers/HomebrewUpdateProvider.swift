@@ -120,10 +120,17 @@ struct HomebrewUpdateProvider: Sendable {
     static func resolvedStatus(
         currentVersion: String,
         remoteVersion: String,
-        buildVersion: String? = nil
+        buildVersion: String? = nil,
+        installedCaskVersion: String? = nil
     ) -> UpdateStatus {
         if remoteVersion == "latest" {
             return .selfManaged
+        }
+
+        // brew upgrades nothing once it has installed this cask version, whatever the
+        // app reports: DBX's 0.6.64 cask installs an app built as 0.6.64-beta.20261102.1.
+        if installedCaskVersion == remoteVersion {
+            return .upToDate
         }
 
         if VersionComparator.isNewer(remoteVersion, than: currentVersion, build: buildVersion) {
@@ -505,7 +512,8 @@ struct HomebrewSnapshot {
         application.status = HomebrewUpdateProvider.resolvedStatus(
             currentVersion: application.currentVersion,
             remoteVersion: remoteVersion,
-            buildVersion: application.buildVersion
+            buildVersion: application.buildVersion,
+            installedCaskVersion: cask.installed
         )
         switch application.status {
         case .updateAvailable:
@@ -724,6 +732,8 @@ struct BrewInfoResponse: Decodable, Sendable {
 struct BrewCask: Decodable, Sendable {
     let token: String
     let version: String
+    /// The version Homebrew last installed, which goes stale once the app updates itself.
+    let installed: String?
     let homepage: String?
     let url: String?
     let artifacts: [BrewArtifact]
@@ -731,6 +741,7 @@ struct BrewCask: Decodable, Sendable {
     enum CodingKeys: String, CodingKey {
         case token
         case version
+        case installed
         case homepage
         case url
         case artifacts

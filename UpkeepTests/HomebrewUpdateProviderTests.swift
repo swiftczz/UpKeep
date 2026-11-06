@@ -159,6 +159,47 @@ final class HomebrewUpdateProviderTests: XCTestCase {
         }
     }
 
+    func testCaskBrewAlreadyInstalledIsUpToDateWhateverTheAppReports() throws {
+        // DBX's 0.6.64 cask installs an app built as 0.6.64-beta.20261102.1.
+        func check(appVersion: String, brewInstalled: String) throws -> AppRecord {
+            let info = try JSONDecoder().decode(
+                BrewInfoResponse.self,
+                from: Data(
+                    """
+                    {"casks":[{"token":"dbx","version":"0.6.64","installed":"\(brewInstalled)",
+                      "homepage":"https://dbxio.com/",
+                      "url":"https://github.com/t8y2/dbx/releases/download/v0.6.64/DBX_0.6.64_arm64.dmg",
+                      "artifacts":[{"app":["DBX.app"],"target":"/Applications/DBX.app"}]}]}
+                    """.utf8))
+            // `brew outdated` leaves out casks that update themselves.
+            let outdated = try JSONDecoder().decode(
+                BrewOutdatedResponse.self, from: Data(#"{"casks":[]}"#.utf8))
+            return HomebrewSnapshot(info: info, outdated: outdated, packageApplicationPaths: [:])
+                .applying(
+                    to: AppRecord(
+                        name: "DBX",
+                        bundleIdentifier: "com.dbx.app",
+                        applicationURL: URL(fileURLWithPath: "/Applications/DBX.app"),
+                        currentVersion: appVersion,
+                        updateConfiguration: UpdateConfiguration(
+                            mechanism: .homebrew, identifier: "dbx"),
+                        status: .upToDate))
+        }
+
+        let current = try check(appVersion: "0.6.64-beta.20261102.1", brewInstalled: "0.6.64")
+        XCTAssertEqual(current.updateConfiguration.mechanism, .homebrew)
+        XCTAssertEqual(current.status, .upToDate)
+        XCTAssertEqual(current.latestVersion, "0.6.64-beta.20261102.1")
+        XCTAssertFalse(current.canAutomaticallyUpdate)
+
+        // Once the app has updated itself, brew's record is stale and the app's version decides.
+        let beta = try check(appVersion: "0.6.64-beta.20261102.1", brewInstalled: "0.6.62")
+        XCTAssertEqual(beta.status, .updateAvailable)
+        XCTAssertEqual(beta.latestVersion, "0.6.64")
+        XCTAssertTrue(beta.canAutomaticallyUpdate)
+        XCTAssertEqual(try check(appVersion: "0.6.64", brewInstalled: "0.6.62").status, .upToDate)
+    }
+
     func testKeepsFirstPartyUpdateAvailableWhenBrewHasNoUpdate() throws {
         let info = try JSONDecoder().decode(
             BrewInfoResponse.self,
