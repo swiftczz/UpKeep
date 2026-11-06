@@ -70,4 +70,38 @@ final class VersionComparatorTests: XCTestCase {
         XCTAssertTrue(VersionComparator.isNewer("2.0", than: "2.0-rc.9"))
         XCTAssertFalse(VersionComparator.isNewer("2.0-rc.9", than: "2.0"))
     }
+
+    func testPromotedPrereleaseNeedsAPackageNamingTheWholeInstalledVersion() {
+        let installed = "0.6.63-beta.20261101.3"
+        func package(_ path: String) -> URL { URL(string: "https://dl.dbxio.com/releases/\(path)")! }
+        let promoted = package(
+            "stable/v0.6.63-beta.20261101.3/DBX_0.6.63-beta.20261101.3_arm64.app.tar.gz")
+
+        XCTAssertTrue(
+            VersionComparator.isPromotedPrerelease(installed, as: "0.6.63", packageURL: promoted))
+        XCTAssertTrue(
+            VersionComparator.isPromotedPrerelease(installed, as: "v0.6.63.0", packageURL: promoted))
+
+        // Another build of the same beta, or a package that names no version.
+        for other in [
+            "stable/v0.6.63-beta.20261101.30/DBX_arm64.app.tar.gz",
+            "stable/v0.6.63-beta.20261101.3.1/DBX_arm64.app.tar.gz",
+            "stable/v10.6.63-beta.20261101.3/DBX_arm64.app.tar.gz",
+            "stable/DBX_arm64.app.tar.gz",
+        ] {
+            XCTAssertFalse(
+                VersionComparator.isPromotedPrerelease(
+                    installed, as: "0.6.63", packageURL: package(other)), other)
+        }
+        // A newer release, a later pre-release, or an installed release build.
+        XCTAssertFalse(
+            VersionComparator.isPromotedPrerelease(installed, as: "0.6.64", packageURL: promoted))
+        XCTAssertFalse(
+            VersionComparator.isPromotedPrerelease(
+                installed, as: "0.6.63-beta.20261102.1", packageURL: promoted))
+        XCTAssertFalse(
+            VersionComparator.isPromotedPrerelease("0.6.63", as: "0.6.63", packageURL: promoted))
+        XCTAssertFalse(
+            VersionComparator.isPromotedPrerelease(installed, as: "0.6.63", packageURL: nil))
+    }
 }

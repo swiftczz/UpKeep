@@ -278,6 +278,7 @@ struct GitHubReleasesUpdateProvider: Sendable {
                 releaseDate: release.releaseDate,
                 releaseNotes: releaseNotes,
                 releaseNotesURL: release.releaseURL,
+                packageURL: package?.downloadURL,
                 packageByteCount: package?.size,
                 canInstall: installability.canInstall
             )

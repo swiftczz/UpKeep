@@ -34,6 +34,7 @@ struct CustomAPIUpdateProvider: Sendable {
                     releaseDate: manifest.publicationDate,
                     releaseNotes: manifest.notes,
                     releaseNotesURL: manifest.releaseURL,
+                    packageURL: package?.url,
                     packageByteCount: package?.size,
                     canInstall: package != nil && !application.requiresBundleMigration
                 )

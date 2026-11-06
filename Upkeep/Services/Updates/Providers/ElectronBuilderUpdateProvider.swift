@@ -27,6 +27,7 @@ struct ElectronBuilderUpdateProvider: Sendable {
                 version: manifest.version,
                 releaseDate: manifest.releaseDate,
                 releaseNotes: manifest.releaseNotes?.nonBlankYAMLValue,
+                packageURL: package?.url,
                 packageByteCount: package?.size,
                 canInstall: package != nil
             )

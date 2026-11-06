@@ -295,9 +295,15 @@ extension AppRecord {
         releaseDate: Date? = nil,
         releaseNotes: String? = nil,
         releaseNotesURL: URL? = nil,
+        packageURL: URL? = nil,
         packageByteCount: Int64? = nil,
         canInstall: Bool
     ) {
+        // Once installed, a promoted pre-release still reports its pre-release version.
+        let version =
+            VersionComparator.isPromotedPrerelease(
+                currentVersion, as: version, packageURL: packageURL)
+            ? currentVersion : version
         latestVersion = version
         // A build left from the installed release would be compared against the next
         // install. Providers that publish a build set it after this call.

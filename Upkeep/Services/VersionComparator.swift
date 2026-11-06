@@ -49,6 +49,31 @@ enum VersionComparator {
         return parsed.prereleaseRank < 3
     }
 
+    /// Whether a release is the installed pre-release promoted unchanged, as when
+    /// DBX's stable feed names 0.6.63 but points at the package of the installed
+    /// 0.6.63-beta.20261101.3. Installing it leaves the pre-release version behind.
+    static func isPromotedPrerelease(
+        _ installed: String, as release: String, packageURL: URL?
+    ) -> Bool {
+        guard let packageURL,
+            let installedValue = ParsedVersion(installed),
+            let releaseValue = ParsedVersion(release),
+            installedValue.prereleaseRank < 3, releaseValue.prereleaseRank == 3,
+            installedValue.hasSameNumbers(as: releaseValue)
+        else {
+            return false
+        }
+
+        // The package must name the whole installed version, not a longer one like beta.10.
+        let address = packageURL.absoluteString.removingPercentEncoding ?? packageURL.absoluteString
+        let version = NSRegularExpression.escapedPattern(
+            for: installed.trimmingCharacters(in: .whitespacesAndNewlines))
+        return address.range(
+            of: #"(?<![0-9.])"# + version + #"(?![0-9]|\.[0-9])"#,
+            options: [.regularExpression, .caseInsensitive]
+        ) != nil
+    }
+
     /// Homebrew often publishes `CFBundleVersion` (e.g. ImHex 1.38.1) while the
     /// app's marketing string is shorter (1.38). That is the same installed copy.
     private static func matchesInstalledBuild(_ candidate: String, build: String) -> Bool {
@@ -109,6 +134,15 @@ private struct ParsedVersion: Comparable {
                 Int($0.1)
             } ?? 0
             : 0
+    }
+
+    /// Whether the numbers match, whatever the pre-release labels.
+    func hasSameNumbers(as other: ParsedVersion) -> Bool {
+        let length = max(components.count, other.components.count)
+        return (0..<length).allSatisfy { index in
+            (index < components.count ? components[index] : 0)
+                == (index < other.components.count ? other.components[index] : 0)
+        }
     }
 
     static func < (lhs: ParsedVersion, rhs: ParsedVersion) -> Bool {

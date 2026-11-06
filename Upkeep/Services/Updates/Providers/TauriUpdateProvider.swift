@@ -175,6 +175,7 @@ struct TauriUpdateProvider: Sendable {
                 releaseDate: manifest.publicationDate,
                 releaseNotes: releaseNotes,
                 releaseNotesURL: notesURL,
+                packageURL: selectedPlatform?.url,
                 packageByteCount: selectedPlatform?.size,
                 canInstall: selectedPlatform != nil
             )
