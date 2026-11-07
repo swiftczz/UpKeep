@@ -125,7 +125,15 @@ private struct AppRowAccessoryView: View {
             .accessibilityLabel(progressAccessibilityLabel(updateProgress))
             .transition(.opacity)
         } else if isChecking {
-            ProgressRing(fraction: nil)
+            // The toolbar's refresh arrow in grey, so a check never reads as the blue
+            // ring of an update in progress.
+            Image(systemName: "arrow.clockwise")
+                .font(.caption.weight(.semibold))
+                .foregroundStyle(
+                    backgroundProminence == .increased
+                        ? AnyShapeStyle(.white) : AnyShapeStyle(.secondary)
+                )
+                .symbolEffect(.rotate, isActive: !reduceMotion)
                 .help("正在检查更新")
                 .accessibilityLabel("正在检查更新")
                 .transition(.opacity)
