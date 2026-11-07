@@ -190,8 +190,9 @@ struct UpkeepRootView: View {
                         .frame(width: 16, height: 16)
                 }
                 .keyboardShortcut("r", modifiers: .command)
-                .disabled(!library.updatingApplicationIDs.isEmpty || manualRefreshTask != nil)
-                .help(isManualRefreshInProgress ? library.phase.title ?? "正在刷新…" : "重新扫描并检查所有应用")
+                // Stays available during updates; the refresh skips the applications updating.
+                .disabled(manualRefreshTask != nil)
+                .help(refreshHelp)
                 .accessibilityLabel(isManualRefreshInProgress ? "正在检查更新" : "检查更新")
 
                 SettingsLink {
@@ -429,6 +430,12 @@ struct UpkeepRootView: View {
         Task {
             await library.updateAll(applicationIDs: plan.applicationIDs)
         }
+    }
+
+    private var refreshHelp: String {
+        if isManualRefreshInProgress { return library.phase.title ?? "正在刷新…" }
+        return library.updatingApplicationIDs.isEmpty
+            ? "重新扫描并检查所有应用" : "重新扫描并检查正在更新以外的应用"
     }
 
     private func beginManualRefresh() {

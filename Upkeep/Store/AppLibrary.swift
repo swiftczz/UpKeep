@@ -47,6 +47,9 @@ final class AppLibrary {
     @ObservationIgnored private var requestedRefreshCachePolicy: UpdateCachePolicy = .allowed
     @ObservationIgnored private var requestedRefreshScope: RefreshScope = .due
     @ObservationIgnored private var refreshGeneration = 0
+    /// Applications updating at any point during the current refresh. The refresh
+    /// neither checks them nor replaces their records, which the update owns.
+    @ObservationIgnored private var refreshExcludedIDs = Set<AppRecord.ID>()
     private var lastScannedAt: Date?
     private var hasLoaded: Bool
     private var refreshRequested = false
@@ -359,6 +362,7 @@ final class AppLibrary {
 
     private func finishRefresh(generation: Int) {
         guard generation == refreshGeneration else { return }
+        refreshExcludedIDs.removeAll()
         pendingCheckedFlushTask?.cancel()
         pendingCheckedFlushTask = nil
         pendingCheckedApplications.removeAll(keepingCapacity: true)
@@ -402,8 +406,9 @@ final class AppLibrary {
         await refresh(cachePolicy: .reloadIgnoringCache, scope: .all)
     }
 
+    /// The manual refresh, which runs alongside updates and leaves their applications alone.
     func restartRefresh() async {
-        guard !Task.isCancelled, updatingApplicationIDs.isEmpty else { return }
+        guard !Task.isCancelled else { return }
         refreshGeneration += 1
         refreshRequested = false
         requestedRefreshCachePolicy = .allowed
@@ -474,6 +479,7 @@ final class AppLibrary {
         pendingCheckedFlushTask = nil
         pendingCheckedApplications.removeAll(keepingCapacity: true)
         checkingApplicationIDs.removeAll(keepingCapacity: true)
+        refreshExcludedIDs = updatingApplicationIDs
         alertMessage = nil
 
         let defaultMinutes = AutomaticCheckInterval.minutes(in: userDefaults)
@@ -520,6 +526,7 @@ final class AppLibrary {
 
         let checkStartedAt = Date.now
         func isIncluded(_ application: AppRecord) -> Bool {
+            guard !refreshExcludedIDs.contains(application.id) else { return false }
             switch scope {
             case .all:
                 return true
@@ -626,12 +633,29 @@ final class AppLibrary {
     }
 
     private func publish(_ applications: [AppRecord], selecting selection: AppRecord.ID?) {
-        self.applications = Self.uniqueApplications(applications)
+        let applications = Self.uniqueApplications(
+            Self.keepingRecords(of: refreshExcludedIDs, from: self.applications, in: applications))
+        self.applications = applications
         selectedApplicationID = Self.validSelection(
             selection,
             in: applications,
             ignoring: ignoredBundleIdentifiers
         )
+    }
+
+    /// Keeps the live records of applications being updated: a refresh's copy predates
+    /// the install, and its scan misses an application the installer has moved aside.
+    static func keepingRecords(
+        of applicationIDs: Set<AppRecord.ID>,
+        from live: [AppRecord],
+        in incoming: [AppRecord]
+    ) -> [AppRecord] {
+        guard !applicationIDs.isEmpty else { return incoming }
+        let kept = live.filter { applicationIDs.contains($0.id) }
+        let keptByID = Dictionary(kept.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        let incomingIDs = Set(incoming.map(\.id))
+        return incoming.map { keptByID[$0.id] ?? $0 }
+            + kept.filter { !incomingIDs.contains($0.id) }
     }
 
     private func queueChecked(_ application: AppRecord) {
@@ -656,17 +680,16 @@ final class AppLibrary {
         guard !pending.isEmpty else { return }
         checkingApplicationIDs.subtract(pending.lazy.map(\.id))
         let checkedAt = Date.now
-        for application in pending {
-            applicationCheckedAt[application.id] = checkedAt
-        }
-
         var updated = applications
         for application in pending {
+            // An update that began after this check was queued owns the record now.
             guard !updatingApplicationIDs.contains(application.id),
+                !refreshExcludedIDs.contains(application.id),
                 let index = updated.firstIndex(where: { $0.id == application.id })
             else {
                 continue
             }
+            applicationCheckedAt[application.id] = checkedAt
             updated[index] = Self.coalesceCheckResult(application, over: updated[index])
         }
         applications = updated
@@ -1168,6 +1191,7 @@ final class AppLibrary {
     private func performVisibleUpdate(_ application: AppRecord) async throws -> AppRecord? {
         let applicationID = application.id
         guard updatingApplicationIDs.insert(applicationID).inserted else { return nil }
+        if phase != .idle { refreshExcludedIDs.insert(applicationID) }
         let state = updateStatesByID[applicationID] ?? ApplicationUpdateState()
         if updateStatesByID[applicationID] == nil { updateStatesByID[applicationID] = state }
         state.begin()

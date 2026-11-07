@@ -251,6 +251,41 @@ final class AppLibraryUpdateTests: XCTestCase {
         XCTAssertEqual(library.remainingAutomaticUpdates.count, 2)
     }
 
+    func testManualRefreshDuringAnUpdateLeavesTheUpdatingApplicationAlone() async throws {
+        let feed = URL(string: "https://example.com/appcast.xml")
+        var updating = makeUpdateApplication(name: "First", bundleIdentifier: "com.example.first")
+        updating.updateConfiguration.feedURL = feed
+        var other = makeUpdateApplication(name: "Second", bundleIdentifier: "com.example.second")
+        other.updateConfiguration.feedURL = feed
+
+        // The second scan misses the application because the installer has moved it aside.
+        for scanned in [[updating, other], [other]] {
+            let gate = UpdateGate()
+            let log = CheckLog()
+            let library = try makeLibrary(
+                applications: [updating, other], scannedApplications: scanned,
+                coordinator: RefreshDuringUpdateCoordinator(gate: gate, log: log),
+                runningBundleIdentifiers: [])
+
+            let update = Task { await library.performPrimaryAction(for: updating.id) }
+            while !library.updatingApplicationIDs.contains(updating.id) {
+                try await Task.sleep(for: .milliseconds(10))
+            }
+            let liveRecord = library.applications.first { $0.id == updating.id }
+            await library.restartRefresh()
+
+            let checkedNames = await log.names
+            XCTAssertEqual(checkedNames, ["Second"])
+            XCTAssertEqual(library.applications.first { $0.id == other.id }?.latestVersion, "3.0")
+            XCTAssertEqual(library.applications.first { $0.id == updating.id }, liveRecord)
+            XCTAssertTrue(library.updatingApplicationIDs.contains(updating.id))
+            XCTAssertEqual(library.phase, .idle)
+
+            await gate.open()
+            _ = await update.value
+        }
+    }
+
     func testUpdateAllRunsAtMostFiveUpdatesAtOnce() async throws {
         let applications = (1...7).map {
             makeUpdateApplication(name: "App\($0)", bundleIdentifier: "com.example.app\($0)")
@@ -531,6 +566,7 @@ final class AppLibraryUpdateTests: XCTestCase {
 
     private func makeLibrary(
         applications: [AppRecord],
+        scannedApplications: [AppRecord]? = nil,
         coordinator: any UpdateCoordinating = UpdateCoordinator(),
         runningBundleIdentifiers: Set<String>
     ) throws -> AppLibrary {
@@ -542,7 +578,7 @@ final class AppLibraryUpdateTests: XCTestCase {
 
         return AppLibrary(
             applications: applications,
-            scanner: UpdateSelectionScanner(applications: applications),
+            scanner: UpdateSelectionScanner(applications: scannedApplications ?? applications),
             coordinator: coordinator,
             process: ApplicationProcessClient(
                 isRunning: { runningBundleIdentifiers.contains($0.bundleIdentifier) },
@@ -713,6 +749,39 @@ private struct GatedUpdateCoordinator: UpdateCoordinating {
 
     func check(_ application: AppRecord) async -> AppRecord {
         application
+    }
+
+    func update(
+        _ application: AppRecord,
+        progress: @escaping @Sendable (UpdateProgress) -> Void
+    ) async throws {
+        await gate.wait()
+        throw ProcessRunnerError.failed(status: 1, message: "模拟更新失败")
+    }
+}
+
+private actor CheckLog {
+    private(set) var names: [String] = []
+
+    func append(_ name: String) {
+        names.append(name)
+    }
+}
+
+/// Holds updates at the gate while recording which applications a refresh checks.
+private struct RefreshDuringUpdateCoordinator: UpdateCoordinating {
+    let gate: UpdateGate
+    let log: CheckLog
+
+    func enrich(_ applications: [AppRecord]) async -> [AppRecord] {
+        applications
+    }
+
+    func check(_ application: AppRecord) async -> AppRecord {
+        await log.append(application.name)
+        var checked = application
+        checked.applyRemoteRelease(version: "3.0", canInstall: true)
+        return checked
     }
 
     func update(
