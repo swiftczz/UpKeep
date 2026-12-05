@@ -93,7 +93,7 @@ struct HomebrewUpdateProvider: Sendable {
             }
         }
         defer { monitor.cancel() }
-        _ = try await ProcessRunner.run(
+        let output = try await ProcessRunner.run(
             executableURL: brewURL,
             arguments: ["upgrade", "--cask", "--greedy-auto-updates", token],
             captureTTY: true,
@@ -101,7 +101,23 @@ struct HomebrewUpdateProvider: Sendable {
                 progress(tracker.consuming(chunk))
             }
         )
+        // brew exits successfully when it declines to upgrade a cask.
+        if let reason = Self.skippedUpgradeReason(
+            in: output.standardOutput + "\n" + output.standardError, token: token)
+        {
+            throw HomebrewUpgradeError.skipped(reason: reason)
+        }
         progress(UpdateProgress(fractionCompleted: 1, status: "正在完成…"))
+    }
+
+    /// The reason brew gives in `Not upgrading <token>, <reason>`.
+    static func skippedUpgradeReason(in output: String, token: String) -> String? {
+        let prefix = "Not upgrading \(token), "
+        for line in output.split(whereSeparator: \.isNewline) {
+            guard let range = line.range(of: prefix) else { continue }
+            return line[range.upperBound...].trimmingCharacters(in: .whitespaces)
+        }
+        return nil
     }
 
     private static func resolvedDownloadURL(
@@ -117,11 +133,14 @@ struct HomebrewUpdateProvider: Sendable {
         return info.casks.first { $0.token == token }?.downloadURL
     }
 
+    /// `brewWouldUpgrade` is false when `brew outdated --greedy-auto-updates` leaves the
+    /// cask out, so `brew upgrade` would leave it as it is.
     static func resolvedStatus(
         currentVersion: String,
         remoteVersion: String,
         buildVersion: String? = nil,
-        installedCaskVersion: String? = nil
+        installedCaskVersion: String? = nil,
+        brewWouldUpgrade: Bool = true
     ) -> UpdateStatus {
         if remoteVersion == "latest" {
             return .selfManaged
@@ -129,7 +148,9 @@ struct HomebrewUpdateProvider: Sendable {
 
         // brew upgrades nothing once it has installed this cask version, whatever the
         // app reports: DBX's 0.6.64 cask installs an app built as 0.6.64-beta.20261102.1.
-        if installedCaskVersion == remoteVersion {
+        // Nor an app that updated itself to a build brew doesn't find older than the cask,
+        // such as DBX's 0.6.77 release, still built as 0.6.77-beta.20261201.1.
+        if installedCaskVersion == remoteVersion || !brewWouldUpgrade {
             return .upToDate
         }
 
@@ -237,9 +258,11 @@ struct HomebrewUpdateProvider: Sendable {
                 arguments: ["info", "--json=v2", "--installed", "--cask"],
                 stopsWhenUpkeepQuits: true
             )
+            // The casks `brew upgrade --greedy-auto-updates` would upgrade, judged by brew's
+            // own comparison of a self-updating app's bundle with the cask.
             async let outdatedOutput = ProcessRunner.run(
                 executableURL: brewURL,
-                arguments: ["outdated", "--cask", "--json=v2"],
+                arguments: ["outdated", "--cask", "--greedy-auto-updates", "--json=v2"],
                 stopsWhenUpkeepQuits: true
             )
 
@@ -443,8 +466,11 @@ struct HomebrewSnapshot {
 
         let outdatedItem = outdatedByToken[cask.token]
         let remoteVersion = outdatedItem?.currentVersion ?? cask.version
+        // An app that updates itself keeps its own updater unless that has nothing newer,
+        // as when plain `brew outdated` left such casks out.
         let brewHasUpdate =
             outdatedItem != nil
+            && cask.autoUpdates != true
             && remoteVersion != "latest"
             && VersionComparator.isNewer(
                 remoteVersion,
@@ -479,12 +505,15 @@ struct HomebrewSnapshot {
             return application
         }
 
-        return claiming(cask, remoteVersion: remoteVersion, onto: application)
+        return claiming(
+            cask, remoteVersion: remoteVersion, brewWouldUpgrade: outdatedItem != nil,
+            onto: application)
     }
 
     private func claiming(
         _ cask: BrewCask,
         remoteVersion: String,
+        brewWouldUpgrade: Bool,
         onto application: AppRecord
     ) -> AppRecord {
         var application = application
@@ -513,7 +542,8 @@ struct HomebrewSnapshot {
             currentVersion: application.currentVersion,
             remoteVersion: remoteVersion,
             buildVersion: application.buildVersion,
-            installedCaskVersion: cask.installed
+            installedCaskVersion: cask.installed,
+            brewWouldUpgrade: brewWouldUpgrade
         )
         switch application.status {
         case .updateAvailable:
@@ -734,6 +764,8 @@ struct BrewCask: Decodable, Sendable {
     let version: String
     /// The version Homebrew last installed, which goes stale once the app updates itself.
     let installed: String?
+    /// The app updates itself, so plain `brew outdated` and `brew upgrade` leave it alone.
+    let autoUpdates: Bool?
     let homepage: String?
     let url: String?
     let artifacts: [BrewArtifact]
@@ -742,6 +774,7 @@ struct BrewCask: Decodable, Sendable {
         case token
         case version
         case installed
+        case autoUpdates = "auto_updates"
         case homepage
         case url
         case artifacts
@@ -793,6 +826,24 @@ struct BrewUninstallArtifact: Decodable, Sendable {
         } else {
             packageReceiptIdentifiers =
                 (try? container.decode([String].self, forKey: .pkgutil)) ?? []
+        }
+    }
+}
+
+enum HomebrewUpgradeError: LocalizedError {
+    case skipped(reason: String)
+
+    var errorDescription: String? {
+        switch self {
+        case .skipped(let reason):
+            switch reason {
+            case "no newer app version was detected":
+                return "Homebrew 没有升级：已安装的应用不比它提供的版本旧。"
+            case "the latest version is already installed":
+                return "Homebrew 没有升级：已安装最新版本。"
+            default:
+                return "Homebrew 没有升级：\(reason)"
+            }
         }
     }
 }

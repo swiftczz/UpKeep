@@ -161,19 +161,25 @@ final class HomebrewUpdateProviderTests: XCTestCase {
 
     func testCaskBrewAlreadyInstalledIsUpToDateWhateverTheAppReports() throws {
         // DBX's 0.6.64 cask installs an app built as 0.6.64-beta.20261102.1.
-        func check(appVersion: String, brewInstalled: String) throws -> AppRecord {
+        func check(
+            appVersion: String, brewInstalled: String, brewWouldUpgrade: Bool = false
+        ) throws -> AppRecord {
             let info = try JSONDecoder().decode(
                 BrewInfoResponse.self,
                 from: Data(
                     """
                     {"casks":[{"token":"dbx","version":"0.6.64","installed":"\(brewInstalled)",
-                      "homepage":"https://dbxio.com/",
+                      "auto_updates":true,"homepage":"https://dbxio.com/",
                       "url":"https://github.com/t8y2/dbx/releases/download/v0.6.64/DBX_0.6.64_arm64.dmg",
                       "artifacts":[{"app":["DBX.app"],"target":"/Applications/DBX.app"}]}]}
                     """.utf8))
-            // `brew outdated` leaves out casks that update themselves.
+            // `brew outdated --greedy-auto-updates` lists the cask only when brew finds the
+            // app's bundle older than the cask.
+            let listed =
+                #"{"name":"dbx","installed_versions":["\#(brewInstalled)"],"current_version":"0.6.64"}"#
             let outdated = try JSONDecoder().decode(
-                BrewOutdatedResponse.self, from: Data(#"{"casks":[]}"#.utf8))
+                BrewOutdatedResponse.self,
+                from: Data(#"{"casks":[\#(brewWouldUpgrade ? listed : "")]}"#.utf8))
             return HomebrewSnapshot(info: info, outdated: outdated, packageApplicationPaths: [:])
                 .applying(
                     to: AppRecord(
@@ -192,12 +198,70 @@ final class HomebrewUpdateProviderTests: XCTestCase {
         XCTAssertEqual(current.latestVersion, "0.6.64-beta.20261102.1")
         XCTAssertFalse(current.canAutomaticallyUpdate)
 
-        // Once the app has updated itself, brew's record is stale and the app's version decides.
-        let beta = try check(appVersion: "0.6.64-beta.20261102.1", brewInstalled: "0.6.62")
-        XCTAssertEqual(beta.status, .updateAvailable)
-        XCTAssertEqual(beta.latestVersion, "0.6.64")
-        XCTAssertTrue(beta.canAutomaticallyUpdate)
+        // The app updated itself, leaving brew's record stale, to the release build that
+        // still reports its beta version. brew finds no newer app version and won't upgrade.
+        let promoted = try check(appVersion: "0.6.64-beta.20261102.1", brewInstalled: "0.6.62")
+        XCTAssertEqual(promoted.status, .upToDate)
+        XCTAssertEqual(promoted.latestVersion, "0.6.64-beta.20261102.1")
+        XCTAssertFalse(promoted.canAutomaticallyUpdate)
         XCTAssertEqual(try check(appVersion: "0.6.64", brewInstalled: "0.6.62").status, .upToDate)
+
+        let older = try check(
+            appVersion: "0.6.63-beta.20261030.1", brewInstalled: "0.6.62", brewWouldUpgrade: true)
+        XCTAssertEqual(older.status, .updateAvailable)
+        XCTAssertEqual(older.latestVersion, "0.6.64")
+        XCTAssertTrue(older.canAutomaticallyUpdate)
+    }
+
+    func testAnAppThatUpdatesItselfKeepsItsOwnUpdateWhenBrewHasTheSameOne() throws {
+        let info = try JSONDecoder().decode(
+            BrewInfoResponse.self,
+            from: Data(
+                """
+                {"casks":[{"token":"screendrop","version":"0.32.0","installed":"0.31.3",
+                  "auto_updates":true,"homepage":"https://example.com/screendrop","url":null,
+                  "artifacts":[{"app":["Screendrop.app"],"target":"/Applications/Screendrop.app"}]}]}
+                """.utf8))
+        let outdated = try JSONDecoder().decode(
+            BrewOutdatedResponse.self,
+            from: Data(
+                #"{"casks":[{"name":"screendrop","installed_versions":["0.31.3"],"current_version":"0.32.0"}]}"#
+                    .utf8))
+        let application = AppRecord(
+            name: "Screendrop",
+            bundleIdentifier: "com.fayazahmed.Screendrop",
+            applicationURL: URL(fileURLWithPath: "/Applications/Screendrop.app"),
+            currentVersion: "0.31.3",
+            updateConfiguration: UpdateConfiguration(
+                mechanism: .sparkle, feedURL: URL(string: "https://example.com/appcast.xml")),
+            status: .updateAvailable,
+            latestVersion: "0.32.0"
+        )
+
+        let enriched = HomebrewSnapshot(
+            info: info, outdated: outdated, packageApplicationPaths: [:]
+        ).applying(to: application)
+
+        XCTAssertEqual(enriched.updateConfiguration.mechanism, .sparkle)
+        XCTAssertEqual(enriched.latestVersion, "0.32.0")
+    }
+
+    func testReadsWhyBrewDeclinedAnUpgrade() {
+        let output = """
+            ==> Auto-updating Homebrew...
+            Warning: Not upgrading dbx, no newer app version was detected
+            """
+        XCTAssertEqual(
+            HomebrewUpdateProvider.skippedUpgradeReason(in: output, token: "dbx"),
+            "no newer app version was detected")
+        XCTAssertNil(HomebrewUpdateProvider.skippedUpgradeReason(in: output, token: "db"))
+        XCTAssertNil(
+            HomebrewUpdateProvider.skippedUpgradeReason(
+                in: "==> Upgrading 1 outdated package:\ndbx 0.6.76 -> 0.6.77", token: "dbx"))
+        XCTAssertEqual(
+            HomebrewUpgradeError.skipped(reason: "no newer app version was detected")
+                .localizedDescription,
+            "Homebrew 没有升级：已安装的应用不比它提供的版本旧。")
     }
 
     func testKeepsFirstPartyUpdateAvailableWhenBrewHasNoUpdate() throws {
