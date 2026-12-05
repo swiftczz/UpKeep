@@ -66,10 +66,9 @@ enum ApplicationPackageInstaller {
         }
 
         let fileManager = FileManager.default
-        let workingDirectory = fileManager.temporaryDirectory
-            .appendingPathComponent("Upkeep-update-\(UUID().uuidString)", isDirectory: true)
-        try fileManager.createDirectory(at: workingDirectory, withIntermediateDirectories: true)
-        defer { try? fileManager.removeItem(at: workingDirectory) }
+        let updateDirectory = try UpdateWorkingDirectory()
+        defer { updateDirectory.remove() }
+        let workingDirectory = updateDirectory.url
 
         progress(.indeterminate("正在下载…"))
         let downloadedURL = try await download(
@@ -390,13 +389,18 @@ enum ApplicationPackageInstaller {
         return configuration
     }
 
-    private static func download(
+    /// Downloads into `directory`, the partial file included, so nothing outlives the
+    /// update's own folder.
+    static func download(
         from url: URL,
         into directory: URL,
         allowsInstallerPackage: Bool = false,
         progress: @escaping @Sendable (UpdateProgress) -> Void
     ) async throws -> URL {
-        let downloader = FileDownloadTask(progress: progress)
+        let downloader = FileDownloadTask(
+            destination: directory.appendingPathComponent("download.partial"),
+            progress: progress
+        )
         defer { downloader.invalidate() }
 
         let totalAttempts = NetworkRetryPolicy.downloadAttempts
@@ -449,22 +453,6 @@ enum ApplicationPackageInstaller {
                     retryAfter: NetworkRetryPolicy.retryAfterDelay(from: error)
                 )
             }
-        }
-    }
-
-    /// URLSession keeps an interrupted download's partial file in the temporary directory
-    /// for resuming, and nothing removes it once the download is abandoned. The file is
-    /// named only inside the resume data's archive.
-    static func discardPartialDownload(resumeData: Data) {
-        guard
-            let archive = try? PropertyListSerialization.propertyList(
-                from: resumeData, format: nil) as? [String: Any]
-        else { return }
-        let values = archive["$objects"] as? [Any] ?? Array(archive.values)
-        for case let name as String in values
-        where name.wholeMatch(of: /CFNetworkDownload_[A-Za-z0-9]+\.tmp/) != nil {
-            try? FileManager.default.removeItem(
-                at: FileManager.default.temporaryDirectory.appendingPathComponent(name))
         }
     }
 
@@ -666,16 +654,27 @@ private struct DownloadedFile: Sendable {
     let suggestedFilename: String?
 }
 
-private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unchecked Sendable {
+/// Writes the download into a file of its own as it arrives. An interrupted attempt then
+/// continues from the bytes already there with a range request, and the partial file
+/// lives in the update's folder instead of URLSession's in the shared temporary folder.
+private final class FileDownloadTask: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let destination: URL
     private let progress: @Sendable (UpdateProgress) -> Void
     private let lock = NSLock()
     private var continuation: CheckedContinuation<DownloadedFile, any Error>?
-    private var activeTask: URLSessionDownloadTask?
-    private var stagedURL: URL?
+    private var activeTask: URLSessionDataTask?
     private var isCancelled = false
-    /// Left by an interrupted attempt so the next one continues instead of starting over.
-    private var resumeData: Data?
+    private var file: FileHandle?
+    /// Why the download stopped its own task, such as a status code it refused.
+    private var failure: (any Error)?
+    private var isRequestingRange = false
+    /// Bytes in the destination file, carried across attempts.
     private var receivedBytes: Int64 = 0
+    private var expectedBytes: Int64?
+    /// The ETag or Last-Modified date the bytes on disk came with. A range request made
+    /// with it gets the rest of that same file, or the whole file again if it changed.
+    private var validator: String?
+    private var suggestedFilename: String?
 
     private lazy var session = URLSession(
         configuration: ApplicationPackageInstaller.downloadSessionConfiguration(),
@@ -684,8 +683,10 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
     )
 
     init(
+        destination: URL,
         progress: @escaping @Sendable (UpdateProgress) -> Void
     ) {
+        self.destination = destination
         self.progress = progress
     }
 
@@ -714,19 +715,17 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
     var canResume: Bool {
         lock.lock()
         defer { lock.unlock() }
-        return resumeData != nil
+        return receivedBytes > 0 && validator != nil
     }
 
     func invalidate() {
         cancel()
         session.finishTasksAndInvalidate()
         lock.lock()
-        let abandonedResumeData = resumeData
-        resumeData = nil
+        let file = self.file
+        self.file = nil
         lock.unlock()
-        if let abandonedResumeData {
-            ApplicationPackageInstaller.discardPartialDownload(resumeData: abandonedResumeData)
-        }
+        try? file?.close()
     }
 
     private func start(
@@ -740,13 +739,15 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
             return
         }
 
+        var request = request
+        isRequestingRange = receivedBytes > 0 && validator != nil
+        if isRequestingRange, let validator {
+            request.setValue("bytes=\(receivedBytes)-", forHTTPHeaderField: "Range")
+            request.setValue(validator, forHTTPHeaderField: "If-Range")
+        }
         self.continuation = continuation
-        stagedURL = nil
-        receivedBytes = 0
-        let task =
-            resumeData.map { session.downloadTask(withResumeData: $0) }
-            ?? session.downloadTask(with: request)
-        resumeData = nil
+        failure = nil
+        let task = session.dataTask(with: request)
         activeTask = task
         lock.unlock()
         task.resume()
@@ -770,43 +771,107 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didWriteData bytesWritten: Int64,
-        totalBytesWritten: Int64,
-        totalBytesExpectedToWrite: Int64
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping @Sendable (URLSession.ResponseDisposition) -> Void
     ) {
-        // A resumed task counts the bytes it carried over.
-        lock.lock()
-        receivedBytes = totalBytesWritten
-        lock.unlock()
-        guard totalBytesExpectedToWrite > 0 else { return }
-        progress(
-            UpdateProgress(
-                fractionCompleted: UpdateProgress.clamp(
-                    Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
-                ),
-                status: "正在下载…",
-                completedBytes: totalBytesWritten,
-                totalBytes: totalBytesExpectedToWrite
+        do {
+            guard let response = response as? HTTPURLResponse else {
+                throw ApplicationPackageInstallerError.downloadFailed
+            }
+            if let refusal = refusal(of: response, from: dataTask) {
+                throw refusal
+            }
+            try openFile(for: response)
+            completionHandler(.allow)
+        } catch {
+            fail(error)
+            completionHandler(.cancel)
+        }
+    }
+
+    private func refusal(of response: HTTPURLResponse, from task: URLSessionTask) -> (any Error)? {
+        if response.statusCode == 401,
+            response.url.map(GitHubRequestAuthorization.isAPIURL) == true,
+            let header = task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
+            header.hasPrefix("Bearer ")
+        {
+            let token = String(header.dropFirst(7))
+            Task { @MainActor in GitHubAccount.shared.reject(token: token) }
+            return GitHubAuthenticationError.invalidToken
+        }
+        guard (200..<300).contains(response.statusCode) else {
+            return UpdateHTTPError.statusCode(
+                response.statusCode,
+                retryAfter: NetworkRetryPolicy.retryAfterDelay(from: response)
             )
-        )
+        }
+        return nil
+    }
+
+    private func openFile(for response: HTTPURLResponse) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        if response.statusCode == 206 {
+            // The rest of the file on disk.
+            guard isRequestingRange,
+                let range = Self.contentRange(of: response), range.start == receivedBytes
+            else {
+                throw ApplicationPackageInstallerError.downloadFailed
+            }
+            let file = try FileHandle(forWritingTo: destination)
+            try file.truncate(atOffset: UInt64(receivedBytes))
+            self.file = file
+            expectedBytes =
+                range.total
+                ?? (response.expectedContentLength > 0
+                    ? receivedBytes + response.expectedContentLength : nil)
+            suggestedFilename = suggestedFilename ?? response.suggestedFilename
+            return
+        }
+        // The whole file, also when the server ignored the range or the file changed.
+        try Data().write(to: destination)
+        file = try FileHandle(forWritingTo: destination)
+        receivedBytes = 0
+        expectedBytes = response.expectedContentLength > 0 ? response.expectedContentLength : nil
+        validator = Self.rangeValidator(of: response)
+        suggestedFilename = response.suggestedFilename
     }
 
     func urlSession(
         _ session: URLSession,
-        downloadTask: URLSessionDownloadTask,
-        didFinishDownloadingTo location: URL
+        dataTask: URLSessionDataTask,
+        didReceive data: Data
     ) {
-        let destination = FileManager.default.temporaryDirectory
-            .appendingPathComponent("Upkeep-download-\(UUID().uuidString)")
-        do {
-            try FileManager.default.copyItem(at: location, to: destination)
-            lock.lock()
-            stagedURL = destination
+        lock.lock()
+        guard let file else {
             lock.unlock()
-        } catch {
-            finish(.failure(error))
+            return
         }
+        do {
+            try file.write(contentsOf: data)
+        } catch {
+            failure = error
+            lock.unlock()
+            dataTask.cancel()
+            return
+        }
+        receivedBytes += Int64(data.count)
+        let completedBytes = receivedBytes
+        let totalBytes = expectedBytes
+        lock.unlock()
+
+        guard let totalBytes, totalBytes > 0 else { return }
+        progress(
+            UpdateProgress(
+                fractionCompleted: UpdateProgress.clamp(
+                    Double(completedBytes) / Double(totalBytes)
+                ),
+                status: "正在下载…",
+                completedBytes: completedBytes,
+                totalBytes: totalBytes
+            )
+        )
     }
 
     func urlSession(
@@ -814,57 +879,38 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
         task: URLSessionTask,
         didCompleteWithError error: (any Error)?
     ) {
-        if let error {
-            lock.lock()
-            resumeData = (error as NSError).userInfo[NSURLSessionDownloadTaskResumeData] as? Data
-            lock.unlock()
+        lock.lock()
+        let file = self.file
+        self.file = nil
+        let failure = self.failure
+        self.failure = nil
+        let isWhole = expectedBytes.map { receivedBytes == $0 } ?? true
+        let suggestedFilename = self.suggestedFilename
+        lock.unlock()
+        try? file?.close()
+
+        if let failure {
+            finish(.failure(failure))
+        } else if let error {
             if (error as? URLError)?.code == .cancelled {
                 finish(.failure(CancellationError()))
             } else {
                 finish(.failure(error))
             }
-            return
-        }
-
-        if let response = task.response as? HTTPURLResponse,
-            !(200..<300).contains(response.statusCode)
-        {
-            if response.statusCode == 401,
-                response.url.map(GitHubRequestAuthorization.isAPIURL) == true,
-                let header = task.originalRequest?.value(forHTTPHeaderField: "Authorization"),
-                header.hasPrefix("Bearer ")
-            {
-                let token = String(header.dropFirst(7))
-                Task { @MainActor in GitHubAccount.shared.reject(token: token) }
-                finish(.failure(GitHubAuthenticationError.invalidToken))
-                return
-            }
-            finish(
-                .failure(
-                    UpdateHTTPError.statusCode(
-                        response.statusCode,
-                        retryAfter: NetworkRetryPolicy.retryAfterDelay(from: response)
-                    )
-                )
-            )
-            return
-        }
-
-        lock.lock()
-        let stagedURL = stagedURL
-        lock.unlock()
-        if let stagedURL {
-            finish(
-                .success(
-                    DownloadedFile(
-                        url: stagedURL,
-                        suggestedFilename: task.response?.suggestedFilename
-                    )
-                )
-            )
-        } else {
+        } else if file == nil {
             finish(.failure(ApplicationPackageInstallerError.downloadFailed))
+        } else if !isWhole {
+            // The connection closed before the body ended.
+            finish(.failure(URLError(.networkConnectionLost)))
+        } else {
+            finish(.success(DownloadedFile(url: destination, suggestedFilename: suggestedFilename)))
         }
+    }
+
+    private func fail(_ error: any Error) {
+        lock.lock()
+        failure = error
+        lock.unlock()
     }
 
     private func finish(_ result: Result<DownloadedFile, any Error>) {
@@ -873,20 +919,39 @@ private final class FileDownloadTask: NSObject, URLSessionDownloadDelegate, @unc
             lock.unlock()
             return
         }
-        let discardedURL: URL?
-        if case .failure = result {
-            discardedURL = stagedURL
-        } else {
-            discardedURL = nil
-        }
         self.continuation = nil
         activeTask = nil
-        stagedURL = nil
         lock.unlock()
-
-        if let discardedURL {
-            try? FileManager.default.removeItem(at: discardedURL)
-        }
         continuation.resume(with: result)
+    }
+
+    /// Only a byte offset into the very file on disk can be resumed: not one a server
+    /// compressed on the way, and not one without a validator that would tell it changed.
+    private static func rangeValidator(of response: HTTPURLResponse) -> String? {
+        if let encoding = response.value(forHTTPHeaderField: "Content-Encoding")?.nonBlankValue,
+            encoding.lowercased() != "identity"
+        {
+            return nil
+        }
+        if response.value(forHTTPHeaderField: "Accept-Ranges")?.lowercased() == "none" {
+            return nil
+        }
+        if let etag = response.value(forHTTPHeaderField: "ETag")?.nonBlankValue,
+            !etag.hasPrefix("W/")
+        {
+            return etag
+        }
+        return response.value(forHTTPHeaderField: "Last-Modified")?.nonBlankValue
+    }
+
+    private static func contentRange(of response: HTTPURLResponse) -> (start: Int64, total: Int64?)?
+    {
+        guard let value = response.value(forHTTPHeaderField: "Content-Range"),
+            let match = value.wholeMatch(of: /\s*bytes\s+(\d+)-\d+\/(\d+|\*)\s*/),
+            let start = Int64(match.1)
+        else {
+            return nil
+        }
+        return (start, Int64(match.2))
     }
 }

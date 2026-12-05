@@ -15,6 +15,7 @@ struct UpkeepApp: App {
                 .task {
                     await Task.detached(priority: .utility) {
                         PrivilegedPackageInstaller.prepareIfBundled()
+                        UpdateWorkingDirectory.removeAbandoned()
                     }.value
                 }
         }
